@@ -1,15 +1,17 @@
 //! The D-Bus side: `org.freedesktop.impl.portal.desktop.victi` at
 //! `/org/freedesktop/portal/desktop`, called by xdg-desktop-portal.
 //!
-//! - [`screencast`]: `org.freedesktop.impl.portal.ScreenCast` (version 5)
-//! - [`screenshot`]: `org.freedesktop.impl.portal.Screenshot` (version 2)
-//! - [`session`]: the `Session` and `Request` objects those create
+//! - [`screencast`][]: `org.freedesktop.impl.portal.ScreenCast` (version 5)
+//! - [`screenshot`][]: `org.freedesktop.impl.portal.Screenshot` (version 2)
+//! - [`settings`][]: `org.freedesktop.impl.portal.Settings` (version 2)
+//! - [`session`][]: the `Session` and `Request` objects those create
 //!
 //! `RemoteDesktop` (input injection) is not served yet.
 
 pub mod screencast;
 pub mod screenshot;
 pub mod session;
+pub mod settings;
 
 use std::{
     collections::HashMap,
@@ -112,13 +114,25 @@ pub async fn serve(
     backend: Arc<dyn Backend>,
     config: Config,
 ) -> zbus::Result<(zbus::Connection, Arc<Portal>)> {
+    let dir = config.victi_config_dir();
     let portal = Portal::new(backend, config);
+    let (settings, changes) = match &dir {
+        Some(dir) => settings::Settings::start(dir),
+        None => {
+            tracing::warn!("no settings directory (no HOME); the theme is the defaults");
+            settings::Settings::start(std::path::Path::new("/nonexistent/victi"))
+        }
+    };
     let conn = builder
         .name(BUS_NAME)?
         .serve_at(OBJECT_PATH, screencast::ScreenCast::new(Arc::clone(&portal)))?
         .serve_at(OBJECT_PATH, screenshot::Screenshot::new(Arc::clone(&portal)))?
+        .serve_at(OBJECT_PATH, settings)?
         .build()
         .await?;
+    conn.executor()
+        .spawn(settings::Settings::emit(conn.clone(), changes), "setting changes")
+        .detach();
     let _ = portal.connection.set(conn.clone());
     Ok((conn, portal))
 }

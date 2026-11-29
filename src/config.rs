@@ -16,8 +16,10 @@
 //! Environment: `VICTI_PORTAL_SOURCE`, `VICTI_PORTAL_SCREENSHOT_DIR`,
 //! `VICTI_PORTAL_MAX_FRAMERATE`, `VICTI_PORTAL_NO_DMABUF=1`.
 //!
-//! The file sits in the shared settings directory of `victi-config`; its
-//! schema is not part of `victi-config` yet.
+//! The file sits in the shared settings directory of `victi-config` (the
+//! same one the Settings portal reads `victi.toml` and `limen.toml` from):
+//! `--config-dir DIR`, else `VICTI_CONFIG_DIR`, else `$XDG_CONFIG_HOME/victi`
+//! or `~/.config/victi`. Its schema is not part of `victi-config` yet.
 
 use std::path::{Path, PathBuf};
 
@@ -30,17 +32,29 @@ pub struct Config {
     pub screenshot_dir: Option<PathBuf>,
     pub max_framerate: Option<u32>,
     pub dmabuf: Option<bool>,
+    /// The settings directory asked for (`--config-dir`); not a file key.
+    #[serde(skip)]
+    pub config_dir: Option<PathBuf>,
 }
 
 impl Config {
-    /// The file (if it exists), then the environment.
-    pub fn load() -> anyhow::Result<Self> {
-        let mut config = match config_path() {
+    /// The file (if it exists) in `config_dir` (else the usual one), then
+    /// the environment.
+    pub fn load(config_dir: Option<PathBuf>) -> anyhow::Result<Self> {
+        let dir = crate::settings::config_dir(config_dir.as_deref(), std::env::var_os("VICTI_CONFIG_DIR"));
+        let mut config = match dir.as_ref().map(|d| d.join("portal.toml")) {
             Some(path) if path.exists() => Self::read(&path)?,
             _ => Self::default(),
         };
+        config.config_dir = dir;
         config.apply_env(|name| std::env::var(name).ok());
         Ok(config)
+    }
+
+    /// Where `victi.toml` and `limen.toml` are: [`Config::load`]'s choice, else
+    /// `victi-config`'s usual one.
+    pub fn victi_config_dir(&self) -> Option<PathBuf> {
+        self.config_dir.clone().or_else(victi_config::config_dir)
     }
 
     pub fn read(path: &Path) -> anyhow::Result<Self> {
@@ -86,14 +100,6 @@ impl Config {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into());
         home.join("Pictures").join("Screenshots")
     }
-}
-
-fn config_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("victi").join("portal.toml"))
 }
 
 #[cfg(test)]

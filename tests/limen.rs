@@ -202,6 +202,7 @@ fn screen_cast_through_pipewire_matches_limens_screenshot() {
             backend,
             Config {
                 screenshot_dir: Some(dir.path().join("shots")),
+                config_dir: Some(dir.path().join("config/victi")),
                 ..Config::default()
             },
         )
@@ -268,7 +269,7 @@ fn screen_cast_through_pipewire_matches_limens_screenshot() {
     let (d, at) = frame.max_difference(&reference);
     eprintln!("PipeWire frame vs limen screenshot: max difference {d} at {at:?}");
     assert!(d <= 1, "the PipeWire frame differs by {d} at {at:?}");
-    assert!(seen.lock().unwrap().frames >= 1 + changes);
+    assert!(seen.lock().unwrap().frames > changes);
     assert_eq!(count_after, count_settled, "frames came while nothing changed");
     stop.store(true, Ordering::Relaxed);
     consumer.join().unwrap();

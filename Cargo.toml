@@ -3,7 +3,7 @@ name = "victi-portal"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
-description = "The VictiDE backend for xdg-desktop-portal: screen casts and screenshots"
+description = "The VictiDE backend for xdg-desktop-portal: screen casts, screenshots and the theme"
 publish = false
 
 [lib]
@@ -27,6 +27,9 @@ futures-channel = "0.3"
 futures-core = "0.3"
 async-io = "2"
 futures-lite = "2"
+
+# The shared settings (victi.toml, limen.toml) and their watcher.
+victi-config = { path = "../victi-config" }
 
 # D-Bus.
 zbus = "5"

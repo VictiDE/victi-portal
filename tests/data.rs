@@ -27,18 +27,21 @@ fn portal_file_names_the_service_and_its_interfaces() {
         interfaces,
         [
             "org.freedesktop.impl.portal.ScreenCast",
-            "org.freedesktop.impl.portal.Screenshot"
+            "org.freedesktop.impl.portal.Screenshot",
+            "org.freedesktop.impl.portal.Settings"
         ]
     );
 }
 
 #[test]
-fn portals_conf_routes_capture_to_victi_and_the_rest_to_gtk() {
+fn portals_conf_routes_capture_and_settings_to_victi_and_the_rest_to_gtk() {
     let conf = read("victi-portals.conf");
     assert!(conf.contains("[preferred]"));
     assert_eq!(value(&conf, "default"), "gtk");
     assert_eq!(value(&conf, "org.freedesktop.impl.portal.ScreenCast"), "victi");
     assert_eq!(value(&conf, "org.freedesktop.impl.portal.Screenshot"), "victi");
+    // Alone: gtk's Settings would answer with gsettings and win or merge.
+    assert_eq!(value(&conf, "org.freedesktop.impl.portal.Settings"), "victi");
     assert_eq!(value(&conf, "org.freedesktop.impl.portal.FileChooser"), "gtk");
 }
 

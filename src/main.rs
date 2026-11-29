@@ -21,15 +21,27 @@ fn main() -> anyhow::Result<()> {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
-    if std::env::args().nth(1).is_some_and(|a| a == "-h" || a == "--help") {
-        println!(
-            "usage: victi-portal\n\nServes {} on the session bus for xdg-desktop-portal.\n\
-             Settings: ~/.config/victi/portal.toml; VICTI_PORTAL_SOURCE, VICTI_PORTAL_LOG.",
-            dbus::BUS_NAME
-        );
-        return Ok(());
+    let mut config_dir = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "usage: victi-portal [--config-dir DIR]\n\nServes {} on the session bus for xdg-desktop-portal.\n\
+                     DIR holds victi.toml and limen.toml (the theme), and portal.toml; default\n\
+                     $VICTI_CONFIG_DIR, else ~/.config/victi.\n\
+                     Environment: VICTI_PORTAL_SOURCE, VICTI_PORTAL_LOG.",
+                    dbus::BUS_NAME
+                );
+                return Ok(());
+            }
+            "--config-dir" => {
+                config_dir = Some(args.next().context("--config-dir needs a directory")?.into());
+            }
+            other => anyhow::bail!("unknown argument {other:?} (see --help)"),
+        }
     }
-    let config = Config::load()?;
+    let config = Config::load(config_dir)?;
     let capture = CaptureClient::connect(None).context("connecting to limen")?;
     let pipewire = PipeWire::start(
         capture.clone(),
