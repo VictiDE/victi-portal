@@ -31,8 +31,8 @@ impl RgbaImage {
         );
         let mut pixels = Vec::with_capacity(w * h * 4);
         for y in 0..h {
-            for px in data[y * stride..y * stride + w * 4].chunks_exact(4) {
-                pixels.extend_from_slice(&format.to_rgba([px[0], px[1], px[2], px[3]]));
+            for px in data[y * stride..y * stride + w * 4].as_chunks::<4>().0 {
+                pixels.extend_from_slice(&format.to_rgba(*px));
             }
         }
         Ok(Self {
@@ -78,7 +78,9 @@ impl RgbaImage {
         let pixels = match info.color_type {
             png::ColorType::Rgba => buf,
             png::ColorType::Rgb => buf
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .flat_map(|p| [p[0], p[1], p[2], 255])
                 .collect(),
             other => anyhow::bail!("{}: unsupported PNG colour type {other:?}", path.display()),

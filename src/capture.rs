@@ -184,10 +184,13 @@ enum Command {
     PointerPosition {
         source: SourceInfo,
         timeout: Duration,
-        done: Box<dyn FnOnce(Option<(i32, i32)>) + Send>,
+        done: PointerDone,
     },
     Stop,
 }
+
+/// Called with the pointer's position over a source, if it is there.
+type PointerDone = Box<dyn FnOnce(Option<(i32, i32)>) + Send>;
 
 struct Inner {
     tx: Mutex<mpsc::Sender<Command>>,
@@ -512,7 +515,7 @@ struct CursorWait {
     source: ExtImageCaptureSourceV1,
     cursor: ExtImageCopyCaptureCursorSessionV1,
     deadline: Instant,
-    done: Option<Box<dyn FnOnce(Option<(i32, i32)>) + Send>>,
+    done: Option<PointerDone>,
 }
 
 #[derive(Default)]
@@ -1222,8 +1225,10 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, SessionId> for State {
             Event::DmabufFormat { format, modifiers } => {
                 if let Some(f) = PixelFormat::from_drm(format) {
                     let list: Vec<u64> = modifiers
-                        .chunks_exact(8)
-                        .map(|c| u64::from_ne_bytes(c.try_into().unwrap()))
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|c| u64::from_ne_bytes(*c))
                         .collect();
                     s.pending.dmabuf.push((f, list));
                 }

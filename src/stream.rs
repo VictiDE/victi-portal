@@ -164,9 +164,12 @@ impl PipeWire {
     }
 }
 
+/// The time to wake at and whether to stop, with the condition to wait on.
+type TickerState = Arc<(Mutex<(Option<Instant>, bool)>, Condvar)>;
+
 /// Wakes the PipeWire loop at a time: frame pacing and retries.
 struct Ticker {
-    shared: Arc<(Mutex<(Option<Instant>, bool)>, Condvar)>,
+    shared: TickerState,
     thread: Option<JoinHandle<()>>,
 }
 
