@@ -1,0 +1,46 @@
+[package]
+name = "victi-portal"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "The VictiDE backend for xdg-desktop-portal: screen casts and screenshots"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "victi-portal"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+png = "0.18"
+libc = "0.2"
+rustix = { version = "1", features = ["fs", "event", "mm", "pipe", "time"] }
+futures-channel = "0.3"
+futures-core = "0.3"
+async-io = "2"
+futures-lite = "2"
+
+# D-Bus.
+zbus = "5"
+
+# The Wayland client of limen: only standard protocols.
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+
+# PipeWire streams.
+pipewire = { version = "0.10", features = ["v1_0_0"] }
+libspa = "0.10"
+libspa-sys = "0.10"
+pipewire-sys = "0.10"
+
+# dmabufs for PipeWire buffers.
+gbm = { version = "0.18", default-features = false }
+drm-fourcc = "2.2"

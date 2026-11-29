@@ -1,0 +1,116 @@
+//! Settings: `~/.config/victi/portal.toml` (`$XDG_CONFIG_HOME/victi/`),
+//! overridden by environment variables.
+//!
+//! ```toml
+//! # Which sources a screen cast shares (see `chooser`), comma-separated.
+//! source = "output:HDMI-A-1"
+//! # Where screenshots are written (default: $XDG_PICTURES_DIR/Screenshots,
+//! # else ~/Pictures/Screenshots).
+//! screenshot_dir = "/home/me/Pictures/Screenshots"
+//! # Highest frame rate a stream offers.
+//! max_framerate = 60
+//! # Offer dmabufs to PipeWire consumers (default true).
+//! dmabuf = true
+//! ```
+//!
+//! Environment: `VICTI_PORTAL_SOURCE`, `VICTI_PORTAL_SCREENSHOT_DIR`,
+//! `VICTI_PORTAL_MAX_FRAMERATE`, `VICTI_PORTAL_NO_DMABUF=1`.
+//!
+//! The file sits in the shared settings directory of `victi-config`; its
+//! schema is not part of `victi-config` yet.
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub source: Option<String>,
+    pub screenshot_dir: Option<PathBuf>,
+    pub max_framerate: Option<u32>,
+    pub dmabuf: Option<bool>,
+}
+
+impl Config {
+    /// The file (if it exists), then the environment.
+    pub fn load() -> anyhow::Result<Self> {
+        let mut config = match config_path() {
+            Some(path) if path.exists() => Self::read(&path)?,
+            _ => Self::default(),
+        };
+        config.apply_env(|name| std::env::var(name).ok());
+        Ok(config)
+    }
+
+    pub fn read(path: &Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
+        toml::from_str(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+    }
+
+    pub fn apply_env(&mut self, var: impl Fn(&str) -> Option<String>) {
+        if let Some(v) = var("VICTI_PORTAL_SOURCE") {
+            self.source = Some(v);
+        }
+        if let Some(v) = var("VICTI_PORTAL_SCREENSHOT_DIR") {
+            self.screenshot_dir = Some(PathBuf::from(v));
+        }
+        if let Some(v) = var("VICTI_PORTAL_MAX_FRAMERATE").and_then(|v| v.parse().ok()) {
+            self.max_framerate = Some(v);
+        }
+        if var("VICTI_PORTAL_NO_DMABUF").is_some_and(|v| v == "1") {
+            self.dmabuf = Some(false);
+        }
+    }
+
+    pub fn max_framerate(&self) -> u32 {
+        self.max_framerate.unwrap_or(60).clamp(1, 1000)
+    }
+
+    pub fn dmabuf(&self) -> bool {
+        self.dmabuf.unwrap_or(true)
+    }
+
+    /// Where screenshots go.
+    pub fn screenshot_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.screenshot_dir {
+            return dir.clone();
+        }
+        if let Some(dir) = std::env::var_os("XDG_PICTURES_DIR").filter(|d| !d.is_empty()) {
+            return PathBuf::from(dir).join("Screenshots");
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into());
+        home.join("Pictures").join("Screenshots")
+    }
+}
+
+fn config_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("victi").join("portal.toml"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_then_environment() {
+        let mut config: Config =
+            toml::from_str("source = \"window:foot\"\nmax_framerate = 30\n").unwrap();
+        assert_eq!(config.source.as_deref(), Some("window:foot"));
+        assert_eq!(config.max_framerate(), 30);
+        assert!(config.dmabuf());
+        config.apply_env(|name| match name {
+            "VICTI_PORTAL_SOURCE" => Some("output:DP-1".into()),
+            "VICTI_PORTAL_NO_DMABUF" => Some("1".into()),
+            _ => None,
+        });
+        assert_eq!(config.source.as_deref(), Some("output:DP-1"));
+        assert!(!config.dmabuf());
+        assert!(toml::from_str::<Config>("colour = 1").is_err());
+    }
+}
