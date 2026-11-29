@@ -1,0 +1,155 @@
+// The Access dialog of victi-portal: "may this application do this?", as
+// xdg-desktop-portal asks it (org.freedesktop.impl.portal.Access, for
+// screenshots first of all) and as the Wallpaper portal asks before it
+// sets a picture. victi-portal (src/picker/scene.rs) shows it on an overlay
+// of its own over the whole output and keeps the focus; the pointer's
+// presses come back as the `press_*` events.
+//
+// Over a dimmed desktop, a glass card: the icon and the title, the
+// subtitle, the body, a picture (the wallpaper's), up to four switches
+// (the request's boolean choices), and Deny and Grant (with the request's
+// own labels). Deny has the focus at first: Enter alone never grants.
+//
+// Facts and texts victi-portal sets (besides the theme's):
+//
+//   sw sh                      the surface's size
+//   has_icon, text icon        a symbolic icon name, or a path
+//   text title, subtitle, body
+//   has_picture, text picture  a picture's path
+//   nt                         switches shown; tg.J.on, text tg.J.label
+//   focus_kind, focus_item     0 switch focus_item, 1 Deny, 2 Grant
+//   text deny_label, grant_label
+
+language 0.9
+import "../lib/tokens.scn"
+import "../lib/materials.scn"
+import "../lib/glass.scn"
+import "../lib/controls.scn"
+
+scene Access {
+    surface { size: full, full }
+
+    include "../lib/theme.scn"
+
+    fact sw = 1280
+    fact sh = 720
+    fact has_icon = false
+    text icon = ""
+    image glyph = from icon, 48, 48
+    text title = ""
+    text subtitle = ""
+    text body = ""
+    fact has_picture = false
+    text picture = ""
+    image shown_picture = from picture, 320, 180
+    fact nt = 0
+    repeat j in 0..4 {
+        fact tg.$j.on = false
+        text tg.$j.label = ""
+    }
+    fact focus_kind = 1
+    fact focus_item = 0
+    text deny_label = "Deny"
+    text grant_label = "Allow"
+
+    event press_toggle
+    event press_deny
+    event press_grant
+
+    let pad = space_6 * ui
+    let cw = 440 * ui
+    let icon = 48 * ui
+    let text_w = cw - 2 * pad
+    // Heights: worked out from what is shown.
+    let head_h = if(has_icon, icon + space_3 * ui, 0)
+    let pic_h = if(has_picture, 180 * ui + space_4 * ui, 0)
+    let toggles_h = nt * (28 * ui + space_2 * ui)
+    let body_y = pad + head_h + title_text.height + space_2 * ui + subtitle_text.height + space_3 * ui
+    let pic_y = body_y + body_text.height + space_4 * ui
+    let toggles_y = pic_y + pic_h
+    let buttons_y = toggles_y + toggles_h + space_2 * ui
+    let ch = buttons_y + 36 * ui + pad
+    let cx = round((sw - cw) / 2)
+    let cy = round((sh - ch) / 2)
+
+    measure title_text
+    measure subtitle_text
+    measure body_text
+
+    box { from: 0, 0; size: sw, sh; color: #000000; opacity: if(contrast_on, 70%, if(scheme == light, 28%, 45%)) }
+
+    group {
+        move: cx, cy
+        PanelGlass(cw, ch, radius_xl)
+
+        image glyph {
+            at: pad, pad
+            size: icon, icon
+            tint: fg
+            show: has_icon
+        }
+        text title {
+            at: pad, pad + head_h
+            anchor: left top
+            width: text_w
+            lines: 2
+            size: size_title
+            weight: weight_strong
+            color: fg
+            family: font
+            measure: title_text
+        }
+        text subtitle {
+            at: pad, pad + head_h + title_text.height + space_2 * ui
+            anchor: left top
+            width: text_w
+            lines: 3
+            size: size_body
+            color: fg
+            family: font
+            measure: subtitle_text
+        }
+        text body {
+            at: pad, body_y
+            anchor: left top
+            width: text_w
+            lines: 6
+            size: size_small
+            color: fg_2
+            family: font
+            measure: body_text
+        }
+        group {
+            show: has_picture
+            box { from: pad, pic_y; size: text_w, 180 * ui; corner: radius_md; color: fg; opacity: if(contrast_on, 0%, 7%) }
+            image shown_picture {
+                at: pad, pic_y
+                size: text_w, 180 * ui
+                fit: contain
+            }
+        }
+        repeat j in 0..4 {
+            group {
+                move: pad, toggles_y + j * (28 * ui + space_2 * ui)
+                show: j < nt
+                Switch(tg[j].on, press_toggle, j, tg.$j.label, if(focus_kind == 0 and focus_item == j, 1, 0)) { }
+                text tg.$j.label {
+                    at: 44 * ui, 10 * ui
+                    anchor: left center
+                    width: text_w - 44 * ui
+                    lines: 1
+                    size: size_body
+                    color: fg
+                    family: font
+                }
+            }
+        }
+        row buttons {
+            at: cw - pad, buttons_y
+            anchor: right top
+            gap: space_2 * ui
+            Button(deny_label, press_deny, 0, false, if(focus_kind == 1, 1, 0)) { }
+            Button(grant_label, press_grant, 0, true, if(focus_kind == 2, 1, 0)) { }
+        }
+    }
+}

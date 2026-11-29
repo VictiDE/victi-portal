@@ -1,0 +1,148 @@
+// Choosing on a frozen frame: an area for an interactive screenshot, or a
+// colour (PickColor) under the loupe. victi-portal (src/picker/overlay.rs)
+// covers each output with an overlay showing the output's frame as it was
+// when the request came, and this scene over it, on a subsurface as big as
+// the output: output K shows the plane at (K * 16384, 0). The loupe's
+// magnified pixels are drawn by victi-portal itself (src/picker/loupe.rs),
+// pixel for pixel, on a subsurface above this one; this scene draws what
+// goes round them.
+//
+// Facts victi-portal sets (besides the theme's):
+//
+//   mode                 area | colour
+//   ow.K oh.K            output K's logical size (0: no output K)
+//   area.K               an area is shown on output K: ax.K ay.K aw.K ah.K
+//   text size.K          its size in pixels, "640 × 480"
+//   making               the area is being made (the button is held)
+//   point.K              the point (the pointer, or the keyboard's) is on
+//                        output K, at px.K py.K
+//   loupe                the loupe's side, logical pixels
+//   swatch_r/g/b         the colour under the point, 0 to 1; text hex
+//   hint.K               the hints show on output K
+//
+// High contrast: the dimming is darker and the area's edge is the text
+// colour. Keyboard: victi-portal's (arrows, Space, Enter, Escape).
+
+language 0.9
+import "../lib/tokens.scn"
+import "../lib/materials.scn"
+import "../lib/glass.scn"
+
+scene Select {
+    surface { size: full, full }
+
+    include "../lib/theme.scn"
+
+    fact mode: area | colour = area
+    fact making = false
+    fact loupe = 145
+    fact swatch_r = 0
+    fact swatch_g = 0
+    fact swatch_b = 0
+    text hex = "#000000"
+    repeat k in 0..4 {
+        fact ow.$k = 0
+        fact oh.$k = 0
+        fact area.$k = false
+        fact ax.$k = 0
+        fact ay.$k = 0
+        fact aw.$k = 0
+        fact ah.$k = 0
+        text size.$k = ""
+        fact point.$k = false
+        fact px.$k = 0
+        fact py.$k = 0
+        fact hint.$k = false
+        measure size_m.$k
+        measure hex_m.$k
+        measure hint_m.$k
+    }
+
+    let dim = if(contrast_on, 62%, 40%)
+    let edge_tone = if(contrast_on, fg, accent)
+    let swatch = rgb(swatch_r, swatch_g, swatch_b)
+
+    repeat k in 0..4 {
+        group {
+            move: k * 16384, 0
+            show: ow.$k > 0
+
+            // ── an area: the rest dimmed, its edge, its size ────────
+            group {
+                show: mode == area
+                // Without an area the whole output is dimmed a little less.
+                box { from: 0, 0; size: ow.$k, oh.$k; color: #000000; opacity: dim * 0.6; show: not area.$k }
+                group {
+                    show: area.$k
+                    box { from: 0, 0; size: ow.$k, ay.$k; color: #000000; opacity: dim }
+                    box { from: 0, ay.$k + ah.$k; size: ow.$k, oh.$k - ay.$k - ah.$k; color: #000000; opacity: dim }
+                    box { from: 0, ay.$k; size: ax.$k, ah.$k; color: #000000; opacity: dim }
+                    box { from: ax.$k + aw.$k, ay.$k; size: ow.$k - ax.$k - aw.$k, ah.$k; color: #000000; opacity: dim }
+                    box { from: ax.$k - 1, ay.$k - 1; size: aw.$k + 2, ah.$k + 2; stroke: focus_ring_width; color: edge_tone }
+                    // Corner handles.
+                    repeat c in 0..4 {
+                        let hx = ax.$k + aw.$k * mod(c, 2)
+                        let hy = ay.$k + ah.$k * floor(c / 2)
+                        box { at: hx, hy; size: 8, 8; corner: 2; color: edge_tone }
+                    }
+                    // The size, under the area (above it near the bottom edge).
+                    let label_y = if(ay.$k + ah.$k + 40 > oh.$k, ay.$k - 34, ay.$k + ah.$k + 10)
+                    group {
+                        move: ax.$k, label_y
+                        PopupGlass(size_m.$k.width + 2 * space_2, 24, radius_md)
+                        row size_label.$k {
+                            at: space_2, 12
+                            anchor: left middle
+                            text size.$k { size: size_small; weight: weight_medium; color: fg; family: font; measure: size_m.$k }
+                        }
+                    }
+                }
+            }
+
+            // ── a colour: the plate under the loupe ────────────────
+            group {
+                show: mode == colour and point.$k
+                // The loupe sits up and to the right of the point, or the
+                // other way near an edge; victi-portal places it the same.
+                let lx = if(px.$k + 24 + loupe > ow.$k, px.$k - 24 - loupe, px.$k + 24)
+                let ly = if(py.$k - 24 - loupe < 0, py.$k + 24, py.$k - 24 - loupe)
+                let hex_w = 14 + space_2 + hex_m.$k.width
+                // A shadow ring round the lens (the lens itself is drawn above).
+                ellipse { at: lx + loupe / 2, ly + loupe / 2; radius: loupe / 2 + 1; stroke: 2; color: #000000; opacity: 35% }
+                group {
+                    move: lx + loupe / 2 - (hex_w + 2 * space_2) / 2, ly + loupe + space_2
+                    PopupGlass(hex_w + 2 * space_2, 28, radius_md)
+                    row hex_row.$k {
+                        at: space_2, 14
+                        anchor: left middle
+                        gap: space_2
+                        group {
+                            size: 14, 14
+                            box { from: 0, 0; size: 14, 14; corner: radius_sm; color: swatch }
+                            // An edge, so a colour close to the plate's still shows.
+                            box { from: 0.5, 0.5; size: 13, 13; corner: radius_sm; stroke: 1; color: fg; opacity: 45% }
+                        }
+                        text hex { size: size_small; weight: weight_strong; color: fg; family: font; measure: hex_m.$k }
+                    }
+                }
+            }
+
+            // ── the hints, at the top middle ──────────────────────
+            group {
+                show: hint.$k
+                move: ow.$k / 2 - (hint_m.$k.width + 2 * space_3) / 2, space_6
+                PopupGlass(hint_m.$k.width + 2 * space_3, 32, radius_md)
+                row hint_row.$k {
+                    at: space_3, 16
+                    anchor: left middle
+                    text if(mode == area, "Drag to select an area · arrows and Space with the keyboard · Enter takes it · Escape cancels", "Click to pick a colour · arrows move · Enter picks · Escape cancels") {
+                        size: size_small
+                        color: fg
+                        family: font
+                        measure: hint_m.$k
+                    }
+                }
+            }
+        }
+    }
+}

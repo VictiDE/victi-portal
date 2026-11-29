@@ -34,9 +34,20 @@ victi-config = { path = "../victi-config" }
 # D-Bus.
 zbus = "5"
 
-# The Wayland client of limen: only standard protocols.
-wayland-client = "0.31.15"
+# The Wayland client of limen: only standard protocols. libwayland
+# underneath (`system`), as scaena needs for its surfaces on the picker's
+# connection.
+wayland-client = { version = "0.31.15", features = ["system"] }
 wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+# The picker's overlay (zwlr_layer_shell_v1).
+wayland-protocols-wlr = { version = "0.3", features = ["client"], optional = true }
+# The picker reads the keyboard itself.
+xkbcommon = { version = "0.8", default-features = false, features = ["wayland"], optional = true }
+# The picker, the region, the loupe and the Access dialog are scaena scenes
+# (pleamar::embed) on surfaces of the portal's own; the library keeps its
+# upstream name. Its default features, as victi-lock has them (Luau needs a
+# C++ compiler to build; the portal's scenes have no logic).
+pleamar = { package = "scaena", path = "../scaena", optional = true }
 
 # PipeWire streams.
 pipewire = { version = "0.10", features = ["v1_0_0"] }
@@ -47,6 +58,12 @@ pipewire-sys = "0.10"
 # dmabufs for PipeWire buffers.
 gbm = { version = "0.18", default-features = false }
 drm-fourcc = "2.2"
+
+[features]
+default = ["picker"]
+# The dialogs (scaena scenes on an overlay). Without it the portal answers
+# with the configured choices only.
+picker = ["dep:pleamar", "dep:xkbcommon", "dep:wayland-protocols-wlr"]
 
 [dev-dependencies]
 serde_json = "1"

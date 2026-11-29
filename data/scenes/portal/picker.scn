@@ -1,0 +1,367 @@
+// The source picker of victi-portal: what a screen cast shares, or what an
+// interactive screenshot shows. victi-portal (src/picker/scene.rs) shows it
+// with scaena's embedding on an overlay of its own over the whole output,
+// keeps the dialog's state (src/picker/sources.rs) and sets the facts
+// below; the keyboard is victi-portal's, and the pointer is handed to the
+// scene, whose presses come back as the `press_*` events.
+//
+// Over a dimmed desktop, a glass panel in the middle:
+//
+//   the title and who asks
+//   the tabs (Screens, Windows, and for a screenshot Area)
+//   a grid of cards, three across and two rows shown: a live miniature
+//     (windows) or a picture taken when the picker opened (screens), the
+//     app's icon, the title and a detail line; ticked when chosen
+//   the options: show the pointer, remember this choice
+//   Cancel and the confirm button
+//
+// Facts and texts victi-portal sets (besides the theme's, lib/theme.scn):
+//
+//   sw sh                    the surface's size
+//   tabs                     how many tabs; tab.K.kind (0 screens, 1 windows, 2 area)
+//   tab                      the tab shown
+//   n                        entries in the shown tab; it.I.kind (as tab.K.kind),
+//                            it.I.chosen, it.I.has_pic, it.I.has_icon
+//   text it.I.title, it.I.detail, it.I.pic (a picture's path), it.I.icon
+//   first_row, rows          the first grid row shown, and how many are
+//                            (1 or 2: as many as the fullest tab needs)
+//   focus_kind, focus_item   where the keyboard is: 0 the tabs, 1 entry
+//                            focus_item, 2 the pointer switch, 3 remember,
+//                            4 Cancel, 5 the confirm button
+//   multiple                 ticks rather than one choice
+//   offer_pointer, pointer_on, offer_remember, remember_on
+//   can_confirm
+//   text title, subtitle, confirm_label, empty_text
+//
+// High contrast: an opaque panel, full-strength text and rings (the shell's
+// theme does it). Reduced motion: nothing moves (nothing does anyway, but
+// the hover veils).
+
+language 0.9
+import "../lib/tokens.scn"
+import "../lib/materials.scn"
+import "../lib/glass.scn"
+import "../lib/controls.scn"
+
+scene Picker {
+    surface { size: full, full }
+
+    include "../lib/theme.scn"
+
+    fact sw = 1280
+    fact sh = 720
+    fact tabs = 2
+    fact tab = 0
+    repeat k in 0..3 {
+        fact tab.$k.kind = 0
+    }
+    fact n = 0
+    repeat i in 0..24 {
+        fact it.$i.kind = 0
+        fact it.$i.chosen = false
+        fact it.$i.has_pic = false
+        fact it.$i.has_icon = false
+        text it.$i.title = ""
+        text it.$i.detail = ""
+        text it.$i.pic = ""
+        text it.$i.icon = ""
+        image it.$i.picture = from it.$i.pic, 192, 108
+        image it.$i.glyph = from it.$i.icon, 32, 32
+    }
+    fact first_row = 0
+    fact rows = 2
+    fact focus_kind = 1
+    fact focus_item = 0
+    fact multiple = false
+    fact offer_pointer = false
+    fact pointer_on = true
+    fact offer_remember = false
+    fact remember_on = false
+    fact can_confirm = true
+    text title = "Share your screen"
+    text subtitle = ""
+    text confirm_label = "Share"
+    text empty_text = "Nothing to share"
+
+    event press_tab
+    event press_item
+    event press_pointer
+    event press_remember
+    event press_cancel
+    event press_confirm
+
+    // ── sizes, all growing with the font size ────────────────────
+    let pad = space_6 * ui
+    let gap = space_3 * ui
+    let thumb_w = 192 * ui
+    let thumb_h = 108 * ui
+    let card_pad = space_2 * ui
+    let card_w = thumb_w + 2 * card_pad
+    let card_h = thumb_h + 2 * card_pad + 44 * ui
+    let pw = 2 * pad + 3 * card_w + 2 * gap
+    let header_h = 64 * ui
+    let tab_h = 32 * ui
+    let grid_y = pad + header_h + tab_h + space_4 * ui
+    let grid_h = rows * card_h + (rows - 1) * gap
+    let options_y = grid_y + grid_h + space_4 * ui
+    let options_h = if(offer_pointer or offer_remember, 28 * ui + space_3 * ui, 0)
+    let buttons_y = options_y + options_h
+    let ph = buttons_y + 36 * ui + pad
+    let px = round((sw - pw) / 2)
+    let py = round((sh - ph) / 2)
+
+    // ── the dimmed desktop ───────────────────────────────────────
+    box { from: 0, 0; size: sw, sh; color: #000000; opacity: if(contrast_on, 70%, if(scheme == light, 28%, 45%)) }
+
+    group {
+        move: px, py
+        PanelGlass(pw, ph, radius_xl)
+
+        // Who asks, and for what.
+        text title {
+            at: pad, pad
+            anchor: left top
+            size: size_title
+            weight: weight_strong
+            color: fg
+            family: font
+        }
+        text subtitle {
+            at: pad, pad + size_title * 1.5
+            anchor: left top
+            width: pw - 2 * pad
+            lines: 1
+            size: size_body
+            color: fg_2
+            family: font
+        }
+
+        // ── the tabs ────────────────────────────────────────────
+        let tab_w = 112 * ui
+        repeat k in 0..3 {
+            let tx = pad + k * (tab_w + space_1 * ui)
+            let ty = pad + header_h
+            let here = tab == k
+            group {
+                move: tx, ty
+                show: k < tabs
+                Plate(tab_w, tab_h, tabhit.$k.hover, tabhit.$k.pressed, if(here, 1, 0)) { }
+                text pick(tab[k].kind, "Screens", "Windows", "Area") {
+                    at: tab_w / 2, tab_h / 2
+                    anchor: center
+                    size: size_body
+                    weight: if(here, weight_strong, weight_medium)
+                    color: fg
+                    family: font
+                }
+                FocusRing(tab_w, tab_h, radius_md, if(here and focus_kind == 0, 1, 0)) { }
+                zone box tabhit.$k {
+                    from: 0, 0
+                    size: tab_w, tab_h
+                    corner: radius_md
+                    cursor: pointer
+                    role: tab
+                    label: pick(tab[k].kind, "Screens", "Windows", "Area")
+                    selected: here
+                }
+            }
+            on press tabhit.$k { emit press_tab(k) }
+        }
+        // A hairline under the tabs.
+        box { from: pad, pad + header_h + tab_h + space_2 * ui; size: pw - 2 * pad, border_w; color: edge; opacity: edge_alpha }
+
+        // ── the grid ────────────────────────────────────────────
+        text empty_text {
+            at: pw / 2, grid_y + grid_h / 2
+            anchor: center
+            size: size_body
+            color: fg_2
+            family: font
+            show: n == 0
+        }
+        repeat i in 0..24 {
+            let row = floor(i / 3) - first_row
+            let col = i - 3 * floor(i / 3)
+            let shown = i < n and row >= 0 and row < rows
+            let cx = pad + col * (card_w + gap)
+            let cy = grid_y + row * (card_h + gap)
+            let chosen = it[i].chosen
+            let focused = focus_kind == 1 and focus_item == i
+            group {
+                move: cx, cy
+                show: shown
+                Plate(card_w, card_h, card.$i.hover, card.$i.pressed, if(chosen, 1, 0)) { }
+                // The miniature's tile, and the miniature fitted in it.
+                box { from: card_pad, card_pad; size: thumb_w, thumb_h; corner: radius_sm; color: fg; opacity: if(contrast_on, 0%, 7%) }
+                box { from: card_pad, card_pad; size: thumb_w, thumb_h; corner: radius_sm; stroke: border_w; color: edge; opacity: edge_alpha }
+                image it.$i.picture {
+                    at: card_pad, card_pad
+                    size: thumb_w, thumb_h
+                    fit: contain
+                    show: it[i].has_pic
+                }
+                // No picture yet: the kind's glyph.
+                group {
+                    show: not it[i].has_pic
+                    // A screen.
+                    box {
+                        at: card_w / 2, card_pad + thumb_h / 2 - 4 * ui
+                        size: 44 * ui, 28 * ui
+                        corner: 3 * ui
+                        stroke: 1.6 * ui
+                        color: fg_2
+                        show: it[i].kind == 0
+                    }
+                    box {
+                        at: card_w / 2, card_pad + thumb_h / 2 + 14 * ui
+                        size: 18 * ui, 2 * ui
+                        color: fg_2
+                        show: it[i].kind == 0
+                    }
+                    // A window, or an area: a frame with a title strip, or corners.
+                    box {
+                        at: card_w / 2, card_pad + thumb_h / 2
+                        size: 48 * ui, 34 * ui
+                        corner: 4 * ui
+                        stroke: 1.6 * ui
+                        color: fg_2
+                        show: it[i].kind == 1
+                    }
+                    box {
+                        at: card_w / 2, card_pad + thumb_h / 2 - 12 * ui
+                        size: 48 * ui, 1.6 * ui
+                        color: fg_2
+                        show: it[i].kind == 1
+                    }
+                    path {
+                        at: card_w / 2, card_pad + thumb_h / 2
+                        stroke: 2 * ui
+                        color: accent
+                        show: it[i].kind == 2
+                        move -30 * ui, -10 * ui
+                        line -30 * ui, -20 * ui
+                        line -18 * ui, -20 * ui
+                    }
+                    path {
+                        at: card_w / 2, card_pad + thumb_h / 2
+                        stroke: 2 * ui
+                        color: accent
+                        show: it[i].kind == 2
+                        move 30 * ui, 10 * ui
+                        line 30 * ui, 20 * ui
+                        line 18 * ui, 20 * ui
+                    }
+                }
+                // The tick, with `multiple`.
+                group {
+                    show: multiple
+                    box {
+                        from: card_w - card_pad - 26 * ui, card_pad + 6 * ui
+                        size: 20 * ui, 20 * ui
+                        corner: radius_sm
+                        color: if(chosen, accent, solid_plate)
+                        opacity: if(chosen, 100%, 80%)
+                    }
+                    box {
+                        from: card_w - card_pad - 26 * ui, card_pad + 6 * ui
+                        size: 20 * ui, 20 * ui
+                        corner: radius_sm
+                        stroke: border_w + 0.5
+                        color: if(chosen, accent, fg)
+                    }
+                    path {
+                        at: card_w - card_pad - 21 * ui, card_pad + 16 * ui
+                        stroke: 2 * ui
+                        color: on_accent
+                        show: chosen
+                        move 0, 0
+                        line 4 * ui, 4 * ui
+                        line 10 * ui, -4 * ui
+                    }
+                }
+                // The icon, the title and the detail.
+                let ly = card_pad + thumb_h + space_2 * ui
+                let icon = icon_md * ui
+                let has_icon = it[i].has_icon
+                image it.$i.glyph {
+                    at: card_pad, ly + 2 * ui
+                    size: icon, icon
+                    show: has_icon
+                }
+                let tx0 = card_pad + if(has_icon, icon + space_2 * ui, 0)
+                text it.$i.title {
+                    at: tx0, ly
+                    anchor: left top
+                    width: card_w - tx0 - card_pad
+                    lines: 1
+                    size: size_body
+                    weight: if(chosen, weight_strong, weight_medium)
+                    color: fg
+                    family: font
+                }
+                text it.$i.detail {
+                    at: tx0, ly + size_body * 1.45
+                    anchor: left top
+                    width: card_w - tx0 - card_pad
+                    lines: 1
+                    size: size_small
+                    color: fg_3
+                    family: font
+                }
+                FocusRing(card_w, card_h, radius_md, if(focused, 1, 0)) { }
+                zone box card.$i {
+                    from: 0, 0
+                    size: card_w, card_h
+                    corner: radius_md
+                    cursor: pointer
+                    role: item
+                    label: it.$i.title
+                    selected: chosen
+                }
+            }
+            on press card.$i { emit press_item(i) }
+        }
+
+        // ── the options ─────────────────────────────────────────
+        group {
+            move: pad, options_y
+            show: offer_pointer
+            Switch(pointer_on, press_pointer, 0, "Show the pointer", if(focus_kind == 2, 1, 0)) { }
+            text "Show the pointer" {
+                at: 44 * ui, 10 * ui
+                anchor: left center
+                size: size_body
+                color: fg
+                family: font
+            }
+        }
+        group {
+            move: pad + if(offer_pointer, 220 * ui, 0), options_y
+            show: offer_remember
+            Switch(remember_on, press_remember, 0, "Remember this choice", if(focus_kind == 3, 1, 0)) { }
+            text "Remember this choice" {
+                at: 44 * ui, 10 * ui
+                anchor: left center
+                size: size_body
+                color: fg
+                family: font
+            }
+        }
+
+        // ── the buttons, at the bottom right ─────────────────────
+        row buttons {
+            at: pw - pad, buttons_y
+            anchor: right top
+            gap: space_2 * ui
+            Button("Cancel", press_cancel, 0, false, if(focus_kind == 4, 1, 0)) { }
+            group {
+                opacity: if(can_confirm, 100%, opacity_disabled)
+                size: confirm_btn.width, confirm_btn.height
+                row confirm_btn {
+                    at: 0, 0
+                    Button(confirm_label, press_confirm, 0, true, if(focus_kind == 5, 1, 0)) { }
+                }
+            }
+        }
+    }
+}
