@@ -2,21 +2,30 @@
 
 ## Role
 
-Applications ask `xdg-desktop-portal` for things Wayland does not give them directly. `victi-portal` answers the requests that touch the screen and the theme. It is a separate process so that PipeWire and D-Bus stay out of the compositor, and a failure here costs a screen share, not the session.
+Applications ask `xdg-desktop-portal` for things Wayland does not give them directly. `victi-portal` answers the requests that touch the screen, the session and the theme, and asks the user when a request needs a person's decision. It is a separate process so that PipeWire and D-Bus stay out of the compositor, and a failure here costs a screen share, not the session.
 
 ## What it implements
 
 | Portal interface | Served by | State |
 |---|---|---|
-| `org.freedesktop.impl.portal.ScreenCast` (version 5) | `victi-portal` | done: outputs and windows, dmabuf and shared memory, hidden or embedded cursor, restore tokens |
-| `org.freedesktop.impl.portal.Screenshot` (version 2) | `victi-portal` | done: `Screenshot` (non-interactive), `PickColor` (the pixel under the pointer) |
+| `org.freedesktop.impl.portal.ScreenCast` (version 5) | `victi-portal` | done: outputs and windows chosen in the picker, dmabuf and shared memory, hidden, embedded or metadata cursor, restore tokens backed by revocable grants |
+| `org.freedesktop.impl.portal.Screenshot` (version 3) | `victi-portal` | done: non-interactive; interactive (a screen, a window, or an area dragged on a frozen frame; `target` 1, 2, 4); `PickColor` under a loupe |
+| `org.freedesktop.impl.portal.Access` | `victi-portal` | done: the scene dialog (the frontend asks it before screenshots and wallpapers) |
+| `org.freedesktop.impl.portal.Inhibit` | `victi-portal` | done: suspend and idle (logind, limen's idle inhibitor); logout and user switch have nothing to hold them; monitors hear the lock |
+| `org.freedesktop.impl.portal.Wallpaper` | `victi-portal` | done on the portal's side: copied, previewed, handed to the shell's command, which the shell does not have yet |
 | `org.freedesktop.impl.portal.Settings` (version 2) | `victi-portal` | done: `ReadAll`, `Read`, `SettingChanged`; colour scheme, accent, contrast, reduced motion, and the `org.gnome.desktop.interface` keys that map (below) |
-| `org.freedesktop.impl.portal.RemoteDesktop` | `victi-portal` | later: input injection needs a protocol in limen first |
-| `FileChooser`, `Access` and the rest | `xdg-desktop-portal-gtk`, for now | `data/victi-portals.conf` routes them |
+| `org.freedesktop.impl.portal.Notification` | `xdg-desktop-portal-gtk` | it sends to `org.freedesktop.Notifications`: the shell's notifications (tested) |
+| `org.freedesktop.impl.portal.RemoteDesktop` | nobody | designed below: needs a virtual pointer in limen |
+| `org.freedesktop.impl.portal.GlobalShortcuts` | nobody | designed below: needs metator to bind keys for applications |
+| `FileChooser` and the rest | `xdg-desktop-portal-gtk` | `data/victi-portals.conf` routes them |
 
-The bus name is `org.freedesktop.impl.portal.desktop.victi`, the object `/org/freedesktop/portal/desktop`. xdg-desktop-portal finds the backend through `data/victi.portal` and chooses it through `data/victi-portals.conf` (`XDG_CURRENT_DESKTOP=victi`). The process is started by D-Bus activation through its systemd user unit (`data/victi-portal.service`).
+The bus name is `org.freedesktop.impl.portal.desktop.victi`, the object `/org/freedesktop/portal/desktop`; the shell's interface (`org.victi.portal.Captures1`) is at `/org/victi/portal` on the same name. xdg-desktop-portal finds the backend through `data/victi.portal` and chooses it through `data/victi-portals.conf` (`XDG_CURRENT_DESKTOP=victi`). The process is started by D-Bus activation through its systemd user unit (`data/victi-portal.service`).
 
-Note on `Screenshot` through the frontend: xdg-desktop-portal serves `org.freedesktop.portal.Screenshot` only when an `Access` implementation exists, and asks it before a non-interactive screenshot. That is xdg-desktop-portal-gtk's dialog for now.
+## Connections, made when needed
+
+Nothing is connected at start. The Wayland connection to limen (`CaptureClient`) is made on the first question about the screen, PipeWire on the first screen cast (`LimenBackend::capture`, `LimenBackend::pipewire`). So `Settings` answers whatever else is missing, and `Screenshot` works without PipeWire. While PipeWire is missing, `ScreenCast.Start` answers 2 (the frontend tells the application the request failed).
+
+A connection that died is made again on the next use: the capture client and the PipeWire thread each keep an `alive` flag that their thread clears when the compositor or the daemon goes away. When that happens every stream it carried ends, and their sessions are closed (`Closed`). Each stream request carries the capture client it captures through, so a stream of the old connection never touches the new one, and stream ids are unique in the process, so stopping an old stream never stops a new one.
 
 ## How it talks to limen
 
@@ -26,57 +35,76 @@ The accepted design named an own protocol, `limen_capture_v1`. Capture is done w
 - `ext-image-capture-source-v1` turns one into a capture source;
 - `ext-image-copy-capture-v1` opens a session on it. The session's constraints (buffer size, shm formats, the dmabuf device and formats with modifiers) drive the PipeWire negotiation; each frame is copied by limen into a buffer this process made, after the GPU is done with it. The first frame of a session comes at once, later ones when the source changed (limen's damage);
 - buffers are `wl_shm` pools on memfds or dmabufs through `zwp_linux_dmabuf_v1.create` (not `create_immed`: a rejected dmabuf is a `failed` event, not a protocol error that would end the connection);
-- a pointer cursor session gives the pointer position for `PickColor`.
+- a pointer cursor session (`ext_image_copy_capture_cursor_session_v1`) gives the pointer's position and, through its own capture session, its image (cursor mode metadata; `PickColor` without dialogs).
 
-Nothing VictiDE-specific is needed, so the portal also works on any compositor with these protocols. An own protocol stays an option if something is missing later (a picker that shows live thumbnails, per-window privacy flags).
+The dialogs are a second connection (`picker::overlay`): `zwlr_layer_shell_v1` overlay surfaces, subsurfaces, `wp_viewporter`, `wp_cursor_shape_v1`, the seat, and `zwp_idle_inhibit_manager_v1` for `Inhibit`.
+
+Nothing VictiDE-specific is needed, so the portal also works on any compositor with these protocols.
 
 ## Layout
 
 ```
 victi-portal/
-  Cargo.toml
+  Cargo.toml        feature `picker` (default): the dialogs, with scaena
   src/
-    main.rs          start-up: settings, the Wayland connection, PipeWire, the bus
+    main.rs         start-up: settings, the services (dialogs, logind, inhibitor), the bus
     lib.rs
     dbus/
-      mod.rs         the shared state, serve(), Session.Close and Closed
-      screencast.rs  CreateSession, SelectSources, Start; properties
-      screenshot.rs  Screenshot, PickColor
-      session.rs     Session and Request objects
-    backend.rs       the Backend trait (the screen as D-Bus needs it); LimenBackend
-    capture.rs       the Wayland client of limen, on its own thread
-    stream.rs        PipeWire producer streams, on their own thread
-    negotiate.rs     format and modifier negotiation (pure logic)
-    pods.rs          SPA pods: EnumFormat, Format, Buffers, Meta
-    alloc.rs         dmabufs from GBM on the device limen names
-    chooser.rs       which sources a cast gets (configured, or the first output)
-    restore.rs       restore data for persist_mode
-    config.rs        ~/.config/victi/portal.toml and the environment
-    format.rs        pixel formats under their DRM, wl_shm and SPA names
-    image.rs         RGBA images, PNG
-    source.rs        outputs and windows; portal type and cursor bits
+      mod.rs        Services, the shared Portal, serve(), sessions closing, the indicator
+      screencast.rs CreateSession, SelectSources, Start; properties
+      screenshot.rs Screenshot, PickColor
+      access.rs     AccessDialog
+      inhibit.rs    Inhibit, CreateMonitor, StateChanged
+      wallpaper.rs  SetWallpaperURI
+      captures.rs   org.victi.portal.Captures1 (the shell's view)
+      session.rs    Session and Request objects
+      settings.rs   Settings
+    picker/
+      mod.rs        the Ui trait and its questions; Configured (no dialogs), Unavailable
+      sources.rs    the source picker's logic: tabs, grid, focus, selection, options
+      select.rs     an area or a point on the outputs' frozen frames
+      access.rs     the Access dialog's logic
+      loupe.rs      the loupe's magnified pixels
+      theme.rs      victi.toml's appearance as the shell's theme facts
+      thumbs.rs     live miniatures through the capture client
+      overlay.rs    the dialogs' Wayland connection: layers, input, pictures
+      scene.rs      ScenePicker: the dialogs as scaena scenes
+    backend.rs      the Backend trait (the screen as D-Bus needs it); LimenBackend, lazy
+    capture.rs      the Wayland client of limen, on its own thread; cursor sessions
+    stream.rs       PipeWire producer streams, on their own thread; the cursor meta
+    negotiate.rs    format and modifier negotiation (pure logic)
+    pods.rs         SPA pods: EnumFormat, Format, Buffers, Meta (header, damage, cursor)
+    alloc.rs        dmabufs from GBM on the device limen names
+    chooser.rs      the configured choice (portal.toml's source)
+    restore.rs      restore data for persist_mode (version 2: a grant)
+    grants.rs       remembered choices, in $XDG_STATE_HOME/victi/portal/grants.toml
+    lock.rs         whether the session is locked (logind's LockedHint)
+    inhibit.rs      what Inhibit holds with (logind, limen's idle inhibitor)
+    config.rs       ~/.config/victi/portal.toml and the environment
+    format.rs       pixel formats under their DRM, wl_shm and SPA names
+    image.rs        RGBA images: PNG, crop, smaller, wl_shm pixels
+    source.rs       outputs and windows; portal type and cursor bits
+    settings.rs     the Settings mapping and store
   data/
-    victi.portal                                     tells xdg-desktop-portal which interfaces we serve
-    victi-portals.conf                               routes each interface to victi or gtk
-    org.freedesktop.impl.portal.desktop.victi.service  D-Bus activation
-    victi-portal.service                             the systemd user unit
-  tests/
-    dbus.rs      the interfaces on a private bus with a fake Backend
-    data.rs      the data files agree with the service
-    limen.rs     end to end: headless limen, private PipeWire, a consumer in the test
-    frontend.rs  end to end through the real xdg-desktop-portal and GStreamer
+    victi.portal, victi-portals.conf, the D-Bus service, the systemd unit
+    scenes/
+      portal/picker.scn  the source picker
+      portal/select.scn  an area, or a colour around the loupe
+      portal/access.scn  the Access dialog (and the wallpaper's preview)
+      lib -> ../../../victi-shell/lib   the shell's library, in a checkout
+  tests/            see Tests
 ```
 
-Threads: zbus runs the D-Bus objects on its executor; `capture` owns the Wayland connection (a poll loop over the connection and an eventfd for commands); `stream` owns the PipeWire main loop. They talk through channels; callbacks from the Wayland thread only forward results.
+Threads: zbus runs the D-Bus objects on its executor; `capture` owns the Wayland connection (a poll loop over the connection and an eventfd for commands); `stream` owns the PipeWire main loop; each dialog runs on a thread of its own with its own Wayland connection (and scaena's render threads); each miniature has a thread. They talk through channels; callbacks from the Wayland thread only forward results.
 
 ## How a screen share goes
 
 1. An application asks xdg-desktop-portal for a screen cast; the frontend calls `CreateSession`, which exports a `Session` object, then `SelectSources` with `types`, `multiple`, `cursor_mode`, `persist_mode` and perhaps `restore_data`.
-2. `Start` chooses the sources: the restore data first, if every source in it is found again; else the configured choice (`chooser`); else the first output. `types` and `multiple` are honoured.
-3. For each source, `stream` opens a capture session and, on its first constraints, a PipeWire stream (`Video/Source`, a driver, allocating its own buffers) that offers the formats limen can fill. `Start` answers with each stream's node id, size, source type and, for outputs, position; with `persist_mode` also `restore_data`.
+2. `Start` chooses the sources: the restore data first, if its grant still exists and every source in it is found again; else it asks the `Ui` (the picker; with `source` configured in `portal.toml`, the configured choice). `types` and `multiple` are honoured. While the session is locked no dialog opens and `Start` fails.
+3. For each source, `stream` opens a capture session and, on its first constraints, a PipeWire stream (`Video/Source`, a driver, allocating its own buffers) that offers the formats limen can fill. `Start` answers with each stream's node id, size, source type and, for outputs, position; with "remember" also `persist_mode` and `restore_data`, without it `persist_mode` 0.
 4. A consumer links (through the restricted PipeWire connection the frontend hands out with `OpenPipeWireRemote`) and picks a format; buffers are allocated and each is also registered with limen as a `wl_buffer` of the session.
-5. While the stream is streaming: dequeue a free buffer, ask limen to capture into it, and on `ready` fill in the chunk, the header metadata (presentation time from limen, sequence number) and video damage, and queue it. The next capture is asked for at once; limen answers when the source changes, so an unchanged screen sends no frames. `max_framerate` caps the rate.
-6. When the application ends the session (`Session.Close`), its streams stop. When the source goes away (the window closes, limen stops the session), the stream ends, the `Session` emits `Closed` and is removed.
+5. While the stream is streaming: dequeue a free buffer, ask limen to capture into it, and on `ready` fill in the chunk, the header metadata (presentation time from limen, sequence number), video damage and, in cursor mode metadata, the cursor, and queue it. The next capture is asked for at once; limen answers when the source changes, so an unchanged screen sends no frames. `max_framerate` caps the rate.
+6. When the application ends the session (`Session.Close`), its streams stop. When the source goes away (the window closes, the output is unplugged, limen stops the session or goes away, PipeWire goes away), the stream ends, the `Session` emits `Closed` and is removed. The shell can end it too (`Captures1.Stop`).
 
 A consumer that links again or picks another format gets new buffers and a new capture session, so its first frame comes at once even if the screen does not change.
 
@@ -92,21 +120,123 @@ The part where consumers usually break. victi-portal follows what xdg-desktop-po
 
 Without a DRM device in the constraints (limen on a software renderer) or with `dmabuf = false`, only shared memory is offered.
 
-## Source choice
+## The dialogs
 
-There is no dialog yet. The picker is to be a `scaena` scene from `victi-shell`, listing outputs and windows (from the same Wayland lists), started by victi-portal, with the choice read back. Until then `source` in `~/.config/victi/portal.toml` (or `VICTI_PORTAL_SOURCE`) lists what to share, `output[:NAME]` and `window[:APP_ID]`, comma-separated; specs of a type the application did not ask for are skipped; without a match the first output (or, for windows only, the first window) is shared. This is an honest stand-in: an application cannot get a window the user did not configure, but the user is not asked either.
+The picker, the area and the loupe, and the Access dialog are scaena scenes embedded in the portal (`pleamar::embed`), the way victi-lock shows its scene: the portal makes the surfaces on a Wayland connection of its own and gives them their roles; scaena draws on them. They are asked for through the `Ui` trait (`picker/mod.rs`): `choose_sources`, `screenshot`, `pick_color`, `access`. `ScenePicker` shows them; `Configured` answers without asking (the configured `source`, the first output, the pixel under the pointer, the configured access), which is what tests, kiosks and `portal.toml`'s `source` get; `Unavailable` refuses everything that needs a person, which is what the portal runs with when the scenes cannot be found, so nothing is shared without being asked.
 
-## Restore tokens
+### Where the scenes are, and what they look like
 
-xdg-desktop-portal keeps the tokens and the data behind them. victi-portal describes its choice in `Start`'s `restore_data` as `("victi", 1, a(usss))`: per source its type, id (output name or toplevel identifier), app id and title. On restore, outputs are found by name, windows by identifier, else app id and title, else app id; if any source is missing, nothing is restored and the normal choice applies. `persist_mode` is returned as asked.
+`data/scenes/portal/{picker,select,access}.scn` import the shell's library (`../lib/tokens.scn`, `materials.scn`, `glass.scn`, `controls.scn`, and include `theme.scn`): the same tokens, glass (`PanelGlass`, `PopupGlass`), controls (`Plate`, `FocusRing`, `Button`, `Switch`) and theme facts as the bar and the launcher. They are installed next to the shell's scenes, `PREFIX/share/victi/scenes/portal/`, so that `../lib` is the shell's; in a checkout `data/scenes/lib` links to `../../../victi-shell/lib`. The portal looks for `portal/picker.scn` in `$VICTI_SCENES` (as the session launcher names the shell's scenes), `PREFIX/share/victi/scenes` next to the binary, `/usr/share/victi/scenes`, then this checkout's `data/scenes`.
+
+The theme is `victi.toml`'s appearance, read at each dialog from the settings directory the Settings portal reads, and given to the scene as the facts the shell's supervisor sends (`picker/theme.rs`; a test checks the names against `lib/theme.scn`): dark, light, high contrast (opaque panels, full-strength text and rings), the accent, the font and its size, reduced motion. limen's own high-contrast mode reaches the scenes as `contrast.high`.
+
+### The picker
+
+One overlay layer surface (overlay layer, every edge, exclusive keyboard) on the output limen chooses, with the scene on it: the desktop dimmed, a glass panel in the middle with who asks, tabs (Screens, Windows, and for a screenshot Area: only the types the application asked for), a grid of cards (three across, one or two rows as the fullest tab needs, scrolled by the keyboard or the wheel), the options, Cancel and Share.
+
+- Screens show a picture of the output taken before the picker opened, the connector name, the size and the description. They are not live: a live capture of the output would show the picker itself. Windows show live miniatures: a capture session per window through the portal's capture client (`thumbs.rs`), at most two frames a second, made small in the portal (limen has no smaller captures) and handed to the scene as PNG files with a version (`path?N`, so scaena reads them again in place), in a private folder of the runtime directory removed with the dialog. limen captures a window alone, so the picker never shows in a window's miniature. Windows that come or go while the picker is open come or go in the grid (the list is read again every second).
+- Each window card has its app's icon (`pleamar::embed::icon` with `IconOf::AppId`), its title and its app id.
+- With `multiple`, cards tick; without it, the card with the focus is the choice.
+- "Show the pointer" is offered when the application asked for a visible pointer (embedded or metadata); turned off, the stream's cursor mode is hidden. "Remember this choice" is offered when the application asked to persist; it is off at first, and off means no restore data (`persist_mode` 0 in the answer).
+- Keyboard: Tab and Shift+Tab move between the tab row, the grid, each option, Cancel and Share; Ctrl+Tab or Ctrl+PageDown switch tabs from anywhere; the arrows move in the tab row and the grid (Up from the first row to the tabs, Down from the last to the options), Home, End, PageUp, PageDown in the grid; Space picks (ticks) the focused card or toggles the focused option; Enter confirms; Escape cancels (response 1). The focus is always shown with the shell's focus ring. The pointer works too: presses on tabs, cards, switches and buttons come back from the scene as `press_*` events.
+- Every zone carries a role and a label for assistive technology (`role: tab`, `item`, `toggle`, `button`; `label:` the title), but scaena's AT-SPI bridge is for standalone scenes only, so these are not exposed yet (see What other parts need).
+
+The logic is `sources.rs` (pure, tested); `scene.rs` turns its view into facts each turn of the loop and only sends what changed.
+
+### Screenshots
+
+Interactive: the outputs' frames are taken first (before anything of the portal shows), then the picker with Screens, Windows and Area; `target` 1 or 2 leaves only that tab, 4 goes straight to the area. A screen gives its frozen frame, a window a capture of the window now, the area the dragged part of a frozen frame. The area: one overlay per output (up to four) showing the output's frozen frame (a `wl_shm` picture through a viewport, pixel for pixel), the scene on a subsurface over it: the rest dimmed, the area's edge and corner handles, its size in pixels, the hints. Dragging with the button makes the area (a release confirms it, an area of a few pixels is a click and selects nothing); the keyboard alone works too (arrows move a point, Shift ten times as far, Space starts and ends the area, Enter takes it, Escape cancels). The logic is `select.rs`.
+
+`PickColor`: the same overlays in point mode with the loupe: 15 × 15 pixels around the point, each a square cell with a faint grid, the middle one outlined, in a round lens with the accent as its rim, drawn by the portal (`loupe.rs`) on a subsurface that follows the point (a picture made bigger by the card would be smoothed); the scene draws the plate under it with the colour's swatch and `#rrggbb`. A click or Enter picks the frozen frame's pixel; arrows move the point a pixel at a time. The colour is answered as sRGB fractions.
+
+### Access
+
+`AccessDialog`'s title, subtitle, body and icon (`IconOf::Name`), its boolean `choices` as switches (other choices are answered with their initial value), and Deny and Grant with the request's labels. Deny has the focus at first, so Enter alone never grants. Escape or Deny answers 1; a granted dialog answers the switches as left. `portal.toml`'s `access = "grant" | "deny"` (`VICTI_PORTAL_ACCESS`) answers without asking.
+
+### One at a time, never while locked
+
+Dialogs come one at a time: a request waits for the dialog before it (or for its own cancellation). A request closed by the application (`Request.Close`) takes its dialog away and answers 1.
+
+No dialog opens while the session is locked: limen would not show it (only lock surfaces are drawn, input goes only to the lock), and it would wait behind the lock and appear after the unlock without anybody having asked for anything. A plain Wayland client cannot see the lock, so the portal reads logind's `LockedHint` of its session (`/org/freedesktop/login1/session/auto`; `lock.rs`): while it is set, `Start` that needs the picker, interactive screenshots, `PickColor`, `Access` and a wallpaper's preview fail (response 2). A lock program must set the hint for this to work (see What other parts need). Streams already running go on, and show what limen allows while locked: outputs show the lock, windows are black (tested).
+
+## Remembered choices
+
+xdg-desktop-portal keeps the restore tokens and the data behind them. victi-portal describes a remembered choice in `Start`'s `restore_data` as `("victi", 2, (s grant, a(usss) sources))`: the id of a grant it keeps, and per source its type, id (output name or toplevel identifier), app id and title. A grant of `persist_mode` 2 is written to `$XDG_STATE_HOME/victi/portal/grants.toml` (`~/.local/state/victi/portal/`), so the token restores after the portal restarts; one of mode 1 lives in memory only. A token restores only while its grant exists and belongs to the same application: the shell can forget an application's grants (`Captures1.Forget`), and its next request asks again. On restore, outputs are found by name, windows by identifier, else app id and title, else app id; if any source is missing, nothing is restored and the picker asks. Version 1 restore data (from before grants) still restores, without a grant to check.
 
 ## Cursor
 
-`AvailableCursorModes` is hidden and embedded: embedded sets `paint_cursors` on the capture session, so limen draws the cursor into the frames. Metadata mode (the cursor image and position as `SPA_META_Cursor`, from an `ext_image_copy_capture_cursor_session_v1`) is not done yet.
+`AvailableCursorModes` is 7: hidden, embedded and metadata. Embedded sets `paint_cursors` on the capture session, so limen draws the pointer into the frames. Metadata follows the pointer with a cursor session over the stream's source: `enter`, `leave`, `position` (the hotspot in the source's pixels) and `hotspot`, and the image through the cursor session's own capture session (one shm frame of limen's arrow, again on new constraints). Each buffer's `SPA_META_Cursor` (offered with the buffer params, up to a 64 × 64 image) carries the position, the hotspot and the image as premultiplied RGBA, or an empty bitmap while the pointer is away from the source. When only the pointer moves, a buffer with empty chunks (no picture, no damage) carries it, as mutter does, so OBS and browsers move their cursor without a new frame; these are paced by `max_framerate` too.
 
-## Screenshots
+## The shell's view: `org.victi.portal.Captures1`
 
-`Screenshot` captures the configured output (else the first) once through shared memory and writes `Screenshot from YYYY-MM-DD HH-MM-SS.png` (UTC) into `screenshot_dir` (default `$XDG_PICTURES_DIR/Screenshots`, else `~/Pictures/Screenshots`), answering its `file://` URI. `interactive` is not supported and answered like a plain screenshot. `PickColor` reads the pixel under the pointer when the call arrives (the position from a cursor session); there is no picking UI, and if the pointer is not over the output the request fails.
+For the bar's capture indicator and "stop sharing", at `/org/victi/portal` on the portal's bus name (`org.freedesktop.impl.portal.desktop.victi`, on the session bus):
+
+```text
+interface org.victi.portal.Captures1
+  property Sessions   a(oa{sv})     read  one entry per screen cast that streams:
+      o            the session (the handle xdg-desktop-portal made)
+      app_id       s      who asked ("" for an unsandboxed program)
+      kind         s      "screencast"
+      since        t      when its streams started, seconds since 1970
+      cursor_mode  u      1 hidden, 2 embedded, 4 metadata
+      sources      a(ussu) per stream: type (1 screen, 2 window), id (output
+                          name or toplevel identifier), what to call it (the
+                          output's name, the window's title), PipeWire node
+  property Active     b             read  whether anything is captured now
+  property Remembered a(ssta(uss))  read  per remembered choice: its id, the
+                          app id, when last used, its sources (type, id, title)
+  method   Stop(o session)                ends that session: its streams stop
+                                          and the application hears Closed
+  method   StopAll()                      ends every session
+  method   Forget(s app_id) -> u          forgets the app's remembered choices
+                                          ("" all): their tokens no longer
+                                          restore; how many were forgotten
+```
+
+Each property sends `org.freedesktop.DBus.Properties.PropertiesChanged` (with its value) when it changes. A bar that wants the indicator watches `Active` and `Sessions` (the sources' names for a tooltip: "Firefox is sharing HDMI-A-1"), and calls `Stop` from its "Stop sharing" item. Besides, whenever `Active` changes, the portal runs the `indicator` command of `portal.toml` with `on` or `off` (default `victi-shell msg bar capture`, the bar's existing `capture.active` mark), so the mark lights before the shell speaks this interface. limen's own capture counts (`capture` in its debug state) cover every client, not only the portal's; the shell can read them through the window manager later (limen's capture.md).
+
+## Inhibit
+
+`Inhibit(flags)` holds, until the request is closed:
+
+| Flag | Held with |
+|---|---|
+| 4 suspend | a logind inhibitor lock, `sleep`, mode `block` |
+| 8 idle | a logind inhibitor lock, `idle`; and a `zwp_idle_inhibitor_v1` on a one-pixel transparent overlay surface of the portal's own (no input, no room): limen counts an inhibitor while its surface is drawn, and a layer surface is, so the session does not go idle: no lock for idleness (victi-lock listens to `ext-idle-notify-v1`), no blanking |
+| 1 logout | nothing: ending the session is victi-session's, which has no inhibitor |
+| 2 user switch | nothing: logind has none for it, and VictiDE has no switcher |
+
+The logind bus is the system bus, or `VICTI_PORTAL_LOGIND_BUS`. A part that cannot be taken is logged and the rest is held. `CreateMonitor` makes a session that hears `StateChanged` with `screensaver-active` (logind's `LockedHint`, looked at every two seconds while a monitor is open) and `session-state` 1 (running: nothing in VictiDE asks applications whether the session may end, so `QueryEndResponse` has nothing to answer).
+
+## Wallpaper
+
+`SetWallpaperURI` takes a `file://` picture, copies it to `$XDG_DATA_HOME/victi/wallpapers/` (the application's file may go away, or be in its sandbox), shows it in the Access dialog when the application asks for a preview (`show-preview`), and runs the `wallpaper` command of `portal.toml` (`VICTI_PORTAL_WALLPAPER`) with the copy's path and `background`, `lockscreen` or `both` (`set-on`, default `both`); its exit status is the answer. The default is `victi-shell msg wallpaper set PATH TARGET`, which victi-shell does not have yet (its `msg` has `bar`, `launcher`, `notifications`): until it does, the request fails (response 2) and the log says why. The frontend asks Access ("Allow Apps to Set Backgrounds?") before it calls the backend, the first time.
+
+## Notification
+
+Not ours: `victi-portals.conf`'s `default=gtk` gives it to xdg-desktop-portal-gtk, whose Notification sends `org.freedesktop.Notifications.Notify`, which the shell's notifications serve. `tests/notification.rs` checks the route with both real portals and a stand-in server.
+
+## RemoteDesktop (designed, not served)
+
+Input injection needs a way in for a pointer: limen has `zwp_virtual_keyboard_manager_v1` (not for sandboxed clients) but no virtual pointer protocol, so the portal does not offer `RemoteDesktop`. The design, for when limen has one:
+
+- `CreateSession`, `SelectDevices` (`types`: keyboard 1, pointer 2; touchscreen 4 not offered), `Start`: a dialog like Access ("org.example.App wants to control this computer", the devices, "Remember this choice"), and, when the application also selects sources on the same session (a remote desktop with a screen cast), the picker for the screens; `persist_mode` and grants as for ScreenCast. `AvailableDeviceTypes` is 3.
+- On `Start`, the portal makes one `zwp_virtual_keyboard_v1` (with the keymap limen sends on `wl_keyboard.keymap`, uploaded with `virtual_keyboard.keymap`) and one virtual pointer on its capture connection.
+- `NotifyKeyboardKeycode` sends the evdev code (`key`, with `modifiers` kept from the keymap's state); `NotifyKeyboardKeysym` looks the keysym up in the keymap (xkbcommon, as the dialogs do) and sends its code with the modifiers it needs; `NotifyPointerMotion` is relative motion; `NotifyPointerMotionAbsolute(stream, x, y)` is absolute motion within the stream's output (the stream's `mapping_id` names it); `NotifyPointerButton`, `NotifyPointerAxis` and `NotifyPointerAxisDiscrete` map to the pointer's button and axis requests, each followed by `frame`.
+- The shell sees remote control in `Captures1` (`kind` `"remotedesktop"`) and can stop it like a screen cast. `ConnectToEIS` (version 2) would need an EIS server in limen; not planned.
+
+## GlobalShortcuts (designed, not served)
+
+Global shortcuts are the window manager's: metator binds keys through limen (`limen_seat_v1.get_key_binding`), and a plain client cannot. The design: `CreateSession`, `BindShortcuts(shortcuts, parent_window)` shows a dialog listing each shortcut's description and preferred trigger (editable, refused when metator already uses it), and hands them to metator; `ListShortcuts` answers what metator bound; `ConfigureShortcuts` opens the same dialog; metator's activations become `Activated` and `Deactivated` (with the key's timestamp), and `ShortcutsChanged` follows any change. The portal needs from metator's socket (`docs/ipc.md`): see What other parts need.
+
+## Robustness
+
+- A window that closes or an output that is unplugged mid-cast: limen stops the capture session, the stream ends, the session is closed (`Closed`), the shell's `Sessions` loses it.
+- limen restarting: every stream of the old connection ends and its session is closed; the next request connects again (tested: a cast after limen came back).
+- PipeWire restarting: the same (tested).
+- The session lock: no dialog opens (above); running streams show what limen allows (tested: a window stream is black while locked, and the window again after the unlock).
+- Many sessions at once: each is independent (tested: four casts of an output and a window at once, eight streams with frames, limen counts them, `StopAll` ends them and limen counts none after).
+- Restore tokens survive the portal's restart (grants in the state file; tested).
 
 ## Theme
 
@@ -121,21 +251,58 @@ xdg-desktop-portal keeps the tokens and the data behind them. victi-portal descr
 
 ## Tests
 
-- Unit tests: formats, negotiation (offers, fixation, failed allocations, renegotiation), SPA pods read back, the chooser, restore data, settings (the mapping, the store, the filters, the config directory), PNG, file names and URIs.
-- `tests/dbus.rs`: the interfaces on a private `dbus-daemon` (own address, no service directories, so nothing is activated) with a fake `Backend`: properties, choices, cursor modes, `Session.Close`, `Closed` when a stream ends, restore data across sessions, `Screenshot` and `PickColor`, and `Settings`: `ReadAll`, `Read` (and its errors), `SettingChanged` after the file is rewritten (and not after an invalid one), the cursor from `limen.toml`.
-- `tests/limen.rs` (with `LIMEN_BIN`): a private runtime directory with its own `dbus-daemon`, `pipewire` and `wireplumber` (its ALSA, Bluetooth, V4L2 and libcamera monitors off, so it opens no hardware), headless limen and stub clients. The Wayland side alone (a capture equals limen's screenshot); then a screen cast through the impl interface, frames pulled from the PipeWire node by a consumer in the test (one per change, none while nothing changes, increasing timestamps), the last frame compared with limen's screenshot; a window stream; on a GPU (`LIMEN_TEST_GPU=hardware`) a consumer that asks for dmabufs, which must get a fixated modifier from limen's list.
-- `tests/frontend.rs` (with `LIMEN_BIN`): the same with the real `/usr/lib/xdg-desktop-portal` on the private bus (our `victi.portal` and `victi-portals.conf`, the `victi-portal` binary): the application's calls on `org.freedesktop.portal.ScreenCast`, `OpenPipeWireRemote`, frames read through the restricted connection by the test's consumer and by `gst-launch-1.0 pipewiresrc`, both compared with limen's screenshot.
-- `tests/settings.rs`: the real `/usr/lib/xdg-desktop-portal` on a private bus with `victi.portal` and `victi-portals.conf`, this crate's service in the test process (no screen behind it): `org.freedesktop.portal.Settings.ReadOne org.freedesktop.appearance color-scheme` is 1 for a dark `victi.toml`, `ReadAll`, and after a rewrite the frontend forwards `SettingChanged` and `ReadOne` says 2, then 1 again.
-- `tests/toolkit.rs` (with `LIMEN_BIN`, `zenity`): headless limen, private PipeWire, the frontend and the `victi-portal` binary (`--config-dir`). zenity (GTK 4, libadwaita) comes up light without the portal and dark with it, goes light when `victi.toml` is rewritten to light and dark again; the window's brightness is measured on limen's screenshots, which are kept in `target/artifacts/settings-*.png`.
+- Unit tests: formats, negotiation, SPA pods (the cursor meta too), the configured choice, restore data (versions 1 and 2), grants (persisted, forgotten, a broken file), settings, PNG, crop and smaller images, file names and URIs; the dialogs' logic: the picker (focus ring, tabs, grid scrolling, single and multiple choice, switches, presses, windows coming and going, the area tab), the area and the point (drag, keyboard, buffer pixels at scale 2), the loupe's pixels, Access (Deny first), the keys; the scenes load; the theme's names are the shell's.
+- `tests/dbus.rs`: the interfaces on a private `dbus-daemon` with a fake `Backend` and a fake `Ui`: properties, the picker's answer in `Start` (pointer off, remember or not), cancelling, closing the request while the picker is up, interactive screenshots and `PickColor` through the `Ui`, `target`, no dialog while locked, restore data across a portal restart (the same state file), a forgotten grant, version 1 tokens, `Captures1` (sessions, `Active`, `Stop`, `StopAll`, the indicator command), Settings.
+- `tests/lazy.rs`: the binary with no compositor and no PipeWire answers Settings and fails casts and screenshots as requests; with limen, a screenshot works without PipeWire, a cast works once PipeWire starts, the session is closed when it stops, and a cast works when it is back.
+- `tests/limen.rs`, `tests/frontend.rs`: as before (frames compared with limen's screenshots, through the impl interface and through the real frontend and GStreamer).
+- `tests/picker.rs`: the dialogs on headless limen (1280 × 720) with the binary and its scenes, driven through limen's debug socket like a person: the picker (to the windows' tab, the second window, the pointer off, remember on, Enter shares it with restore data), Escape cancels (in light, high contrast dark and light), an interactive screenshot of a dragged area equal to the screen as it was, a window chosen with the keyboard, a colour picked under the loupe equal to limen's pixel. Pictures in `target/artifacts/`.
+- `tests/access.rs`: through the real frontend, `org.freedesktop.portal.Screenshot` asks our Access: granted with the keyboard, denied with Escape and with Enter on Deny (dark, light, high contrast), refused while a fake logind says the session is locked.
+- `tests/cursor.rs`: cursor mode metadata: the pointer's position and limen's 14 × 20 arrow in the cursor meta, and cursor-only buffers when only the pointer moves.
+- `tests/inhibit.rs`: through the real frontend with a fake logind: `sleep:idle` held with the reason, no idleness for an `ext-idle-notify-v1` client while inhibited and idleness after the request is closed, a monitor hearing the lock.
+- `tests/wallpaper.rs`: through the real frontend: set (copied, handed to a stand-in command), previewed in the dialog and cancelled, and failing without the command.
+- `tests/notification.rs`: Notification through the frontend and xdg-desktop-portal-gtk to a stand-in `org.freedesktop.Notifications`.
+- `tests/robust.rs`: many sessions, a window closing and an output unplugged mid-cast, the session locked by a test lock client, limen restarting.
+- `tests/settings.rs`, `tests/toolkit.rs`, `tests/data.rs`: as before.
 
-Every test stops what it started and removes its directory.
+Every test runs its own `dbus-daemon`, PipeWire, WirePlumber, limen, frontend and portal under a private runtime directory, never the user's; logind is looked for on the private bus (`VICTI_PORTAL_LOGIND_BUS`) and the indicator command is off unless a test sets one. Every test stops what it started and removes its directory.
+
+## What other parts need
+
+From limen:
+
+1. **A capture exclusion for the portal's own surfaces** (as `captures: hidden` in scaena's language says for pleamar-wm): a request on a surface, or a layer namespace rule, that leaves it out of output captures. Then the picker's screen cards could be live instead of a picture taken before it opened.
+2. **Smaller captures**: a capture session at a chosen size (`ext-image-copy-capture-v1` has none; a limen option on the session or a downscaled source). Miniatures cost a full-size buffer per window today.
+3. **A virtual pointer** for `RemoteDesktop`: `zwlr_virtual_pointer_manager_v1` (version 2, `create_virtual_pointer_with_output`), restricted from sandboxed clients like `zwp_virtual_keyboard_manager_v1`, its events injected as a real pointer's (through bindings, focus and idleness).
+4. **The lock state for privileged clients**, if victi-lock does not set logind's hint: an event telling `session_locked` / `session_unlocked` to clients other than the window manager (or limen setting `LockedHint` itself).
+5. A focused-window hint outside the window manager (`ext-foreign-toplevel-list-v1` has no state), for Screenshot's `target` 8 (the active window); metator's socket has it (`focus`) and could be used instead.
+
+From metator (its socket, `docs/ipc.md`), for `GlobalShortcuts`:
+
+1. `action bind-shortcut APP_ID ID TRIGGER` binding a key chord for an application through limen's key bindings, refused (with the binding that has it) when taken; `action unbind-shortcuts APP_ID [ID]`.
+2. Events on `subscribe`: `shortcut-activated` and `shortcut-deactivated` with the app id, the shortcut's id and the key's time.
+3. The bound shortcuts in the state (`shortcuts`: app id, id, trigger, description) so the portal answers `ListShortcuts` and the shell can show and change them.
+
+From scaena (the embedding, `victi/library.md`):
+
+1. **An AT-SPI bridge for embedded scenes**: the dialogs' zones have roles, labels, `selected` and `checked`, as standalone scenes expose them; embedded, nothing is told to assistive technology yet (the same gap victi-lock notes).
+2. Images from memory (`Instance::image(name, width, height, rgba)`) instead of a PNG file with a version: miniatures and frozen frames are written to the runtime directory and read back today.
+3. Models through the embedding (`Instance::model(name, records)`): lists are a `repeat` of 24 indexed facts and texts today.
+
+From victi-shell:
+
+1. **`victi-shell msg wallpaper set PATH background|lockscreen|both`**: the command the Wallpaper portal runs (exit status 0 when set). Not on main.
+2. **victi-lock setting logind's `LockedHint`** (`org.freedesktop.login1.Session.SetLockedHint(true)` once `locked`, `false` after the unlock), so that the portal shows no dialog while locked and `Inhibit` monitors hear `screensaver-active`.
+3. The bar reading `org.victi.portal.Captures1` for the indicator's tooltip and a "Stop sharing" item calling `Stop` (today the portal lights `capture.active` through `victi-shell msg bar capture on|off`).
+4. The portal's scenes installed with the shell's (`PREFIX/share/victi/scenes/portal/`), or moved into victi-shell; they import `../lib/`.
+5. In `lib/controls.scn`, the primary `Button` keeps white text on the accent in high contrast (about 3.3:1 on the default accent): a high-contrast primary button could be the text colour on the plate.
 
 ## Open
 
-- The scene-based picker (above), and the source choice as a real user decision.
-- Metadata cursor mode.
-- `RemoteDesktop`.
+- The scenes' accessibility (scaena's bridge, above).
+- Output cards that are live (limen's capture exclusion, above).
+- `RemoteDesktop` and `GlobalShortcuts` (designed above).
+- The picker opens on the output limen chooses for an overlay with no output; following the pointer's output would need the output under the pointer (limen's debug state has it; clients do not).
+- A frozen frame of an output with a transform is shown untransformed (`wl_surface.set_buffer_transform` is not set from the capture's transform yet).
 - A GTK 3 theme name (`gtk-theme`) and an icon theme: they need keys in `victi.toml` first.
 - dmabuf frames are checked for their negotiation, not their pixels: the test consumer does not import them.
-- Interactive screenshots (a region or window chooser) belong to the same picker.
 - Damage is whatever limen reports (the whole buffer today); finer damage passes through as soon as limen sends it.

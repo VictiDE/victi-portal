@@ -1,11 +1,11 @@
 # victi-portal
 
-The VictiDE backend for `xdg-desktop-portal`: screen sharing and screenshots through PipeWire, the "what to share" picker, and theme information for applications.
+The VictiDE backend for `xdg-desktop-portal`: screen sharing and screenshots through PipeWire, the "what to share" picker, the Access dialog, inhibiting suspend and idleness, the wallpaper, and theme information for applications.
 
 - License: GPL-3.0
 - Design: [docs/architecture.md](docs/architecture.md)
 
-Status: `ScreenCast` (outputs and windows, dmabuf or shared memory, restore tokens) and `Screenshot` work against limen; the picker is a configured choice until the scene-based one exists; `Settings` (colour scheme, accent colour, contrast, reduced motion, fonts and cursor from `victi.toml` and `limen.toml`, live) works; `RemoteDesktop` is not done.
+Status: `ScreenCast` (outputs and windows chosen in a picker, dmabuf or shared memory, the cursor hidden, embedded or as metadata, restore tokens the user can take back) and `Screenshot` (a screen, a window or an area chosen interactively; `PickColor` under a loupe) work against limen; `Access` is a dialog of the portal's; `Inhibit` holds suspend and idleness; `Wallpaper` hands the picture to the shell (whose command does not exist yet); `Settings` (colour scheme, accent colour, contrast, reduced motion, fonts and cursor from `victi.toml` and `limen.toml`, live) works. The dialogs are scaena scenes in the shell's design. `RemoteDesktop` and `GlobalShortcuts` are designed, not served: they need limen and metator first. PipeWire and limen are connected when needed and again after they restart. The shell sees and stops captures through `org.victi.portal.Captures1`.
 
 ## Install
 
@@ -16,8 +16,24 @@ Status: `ScreenCast` (outputs and windows, dmabuf or shared memory, restore toke
 | `data/victi-portals.conf` | `/usr/share/xdg-desktop-portal/victi-portals.conf` |
 | `data/org.freedesktop.impl.portal.desktop.victi.service` | `/usr/share/dbus-1/services/` |
 | `data/victi-portal.service` | `/usr/lib/systemd/user/` |
+| `data/scenes/portal/` | `/usr/share/victi/scenes/portal/`, next to the shell's scenes (they import its `lib/`) |
 
-The session sets `XDG_CURRENT_DESKTOP=victi`, so xdg-desktop-portal reads `victi-portals.conf`: `ScreenCast`, `Screenshot` and `Settings` from victi-portal, `Settings` from victi-portal alone (so gtk's gsettings do not answer over it), everything else (the file chooser first) from xdg-desktop-portal-gtk.
+The session sets `XDG_CURRENT_DESKTOP=victi`, so xdg-desktop-portal reads `victi-portals.conf`: `Access`, `Inhibit`, `ScreenCast`, `Screenshot`, `Settings` and `Wallpaper` from victi-portal, `Settings` from victi-portal alone (so gtk's gsettings do not answer over it), everything else (the file chooser first, and `Notification`, which xdg-desktop-portal-gtk sends to the shell's `org.freedesktop.Notifications`) from xdg-desktop-portal-gtk.
+
+The dialogs' scenes are found in `$VICTI_SCENES/portal/` (as the session launcher names the shell's scenes), `PREFIX/share/victi/scenes/portal/` next to the binary, `/usr/share/victi/scenes/portal/`, or this checkout's `data/scenes/` (whose `lib` links to `../../../victi-shell/lib`). Without them nothing that needs the user is answered: the portal never shares without asking.
+
+## The dialogs
+
+- **The picker** (screen casts, interactive screenshots): tabs for screens (a picture taken as it opened), windows (live miniatures, the app's icon, title and app id) and, for screenshots, an area; "Show the pointer" and "Remember this choice" when the application allows them. Tab, the arrows, Space and Enter drive it, Ctrl+Tab switches tabs, Escape cancels; the focus ring always shows.
+- **An area**: dragged (or made with the arrows and Space) over the screens as they were when asked.
+- **A colour**: the pixel under a loupe of 15 × 15 magnified pixels, picked with a click or Enter.
+- **Access**: the frontend's "may this application…?" (before screenshots and wallpapers); Deny has the focus first.
+
+They follow `victi.toml` (dark, light, high contrast, accent, font, reduced motion) and the shell's design system (`victi-shell/lib`). None opens while logind says the session is locked. See [docs/architecture.md](docs/architecture.md#the-dialogs).
+
+## For the shell
+
+`org.victi.portal.Captures1` at `/org/victi/portal` (on `org.freedesktop.impl.portal.desktop.victi`) lists the screen casts (application, sources, PipeWire nodes, since when), says whether anything is captured, stops one or all (`Stop`, `StopAll`), and lists and forgets remembered choices (`Remembered`, `Forget`). When capturing starts or stops the portal also runs `victi-shell msg bar capture on|off`, the bar's capture mark. The interface is described in [docs/architecture.md](docs/architecture.md#the-shells-view-orgvictiportalcaptures1).
 
 ## Theme
 
@@ -38,20 +54,25 @@ The directory is `--config-dir DIR`, else `VICTI_CONFIG_DIR`, else `~/.config/vi
 `~/.config/victi/portal.toml`, or the environment:
 
 ```toml
-source = "output:HDMI-A-1"      # what a screen cast shares: output[:NAME], window[:APP_ID], comma-separated
+# source = "output:HDMI-A-1"    # no picker: what a cast shares, output[:NAME], window[:APP_ID], comma-separated (kiosks, tests)
 screenshot_dir = "~/Pictures/Screenshots"
 max_framerate = 60
 dmabuf = true
+access = "ask"                  # or "grant", "deny": Access without the dialog
+indicator = "victi-shell msg bar capture"   # run with on|off when capturing starts or stops ("" for nothing)
+wallpaper = "victi-shell msg wallpaper set" # run with PATH background|lockscreen|both
 ```
 
-`VICTI_PORTAL_SOURCE`, `VICTI_PORTAL_SCREENSHOT_DIR`, `VICTI_PORTAL_MAX_FRAMERATE`, `VICTI_PORTAL_NO_DMABUF=1`; `VICTI_PORTAL_LOG` sets the log filter (default `info`).
+`VICTI_PORTAL_SOURCE`, `VICTI_PORTAL_SCREENSHOT_DIR`, `VICTI_PORTAL_MAX_FRAMERATE`, `VICTI_PORTAL_NO_DMABUF=1`, `VICTI_PORTAL_ACCESS`, `VICTI_PORTAL_INDICATOR`, `VICTI_PORTAL_WALLPAPER`; `VICTI_SCENES` (where the scenes are), `VICTI_PORTAL_LOGIND_BUS` (logind's bus, default the system bus); `VICTI_PORTAL_LOG` sets the log filter (default `info`). Remembered choices are kept in `$XDG_STATE_HOME/victi/portal/grants.toml`, wallpapers in `$XDG_DATA_HOME/victi/wallpapers/`.
 
 ## Tests
 
 ```sh
 cargo test                                    # unit tests, D-Bus tests (also Settings), data files, Settings through the real xdg-desktop-portal
-LIMEN_BIN=/path/to/limen cargo test           # also end to end with headless limen (and zenity, dark through the portal)
-LIMEN_TEST_GPU=hardware LIMEN_BIN=... cargo test   # limen on the GPU: dmabuf streams too
+LIMEN_BIN=/path/to/limen cargo test           # also end to end with headless limen: the dialogs, Access, Inhibit, Wallpaper,
+                                              # the cursor meta, robustness, Notification through xdg-desktop-portal-gtk, zenity
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json LIMEN_BIN=... cargo test   # the dialogs' scenes on software Vulkan
+LIMEN_TEST_GPU=hardware LIMEN_BIN=... cargo test   # limen and the scenes on the GPU: dmabuf streams too
 ```
 
-The end-to-end tests start their own `dbus-daemon`, `pipewire`, `wireplumber` (device monitors off), limen, `xdg-desktop-portal` and `gst-launch-1.0` under a private runtime directory in `/tmp`, and stop them all. `stub-client` is looked for next to `LIMEN_BIN` (or `LIMEN_STUB_CLIENT`). Pictures go to `target/artifacts/` (`VICTI_PORTAL_ARTIFACTS`).
+The end-to-end tests start their own `dbus-daemon`, `pipewire`, `wireplumber` (device monitors off), limen, `xdg-desktop-portal`, `xdg-desktop-portal-gtk`, a fake logind and `gst-launch-1.0` under a private runtime directory in `/tmp`, and stop them all. `stub-client` is looked for next to `LIMEN_BIN` (or `LIMEN_STUB_CLIENT`). The dialogs' tests need the shell's `lib/` next to this checkout (`../victi-shell`). Pictures go to `target/artifacts/` (`VICTI_PORTAL_ARTIFACTS`): the picker, the area, the loupe, Access and the wallpaper preview in dark, light and high contrast.
