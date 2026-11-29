@@ -59,7 +59,9 @@ scene Select {
     }
 
     let dim = if(contrast_on, 62%, 40%)
-    let edge_tone = if(contrast_on, fg, accent)
+    // High contrast: a white edge with a black outline, which shows over
+    // anything under it.
+    let edge_tone = if(contrast_on, #ffffff, accent)
     let swatch = rgb(swatch_r, swatch_g, swatch_b)
 
     repeat k in 0..4 {
@@ -78,11 +80,13 @@ scene Select {
                     box { from: 0, ay.$k + ah.$k; size: ow.$k, oh.$k - ay.$k - ah.$k; color: #000000; opacity: dim }
                     box { from: 0, ay.$k; size: ax.$k, ah.$k; color: #000000; opacity: dim }
                     box { from: ax.$k + aw.$k, ay.$k; size: ow.$k - ax.$k - aw.$k, ah.$k; color: #000000; opacity: dim }
+                    box { from: ax.$k - 3, ay.$k - 3; size: aw.$k + 6, ah.$k + 6; stroke: 1; color: #000000; opacity: if(contrast_on, 100%, 0%) }
                     box { from: ax.$k - 1, ay.$k - 1; size: aw.$k + 2, ah.$k + 2; stroke: focus_ring_width; color: edge_tone }
                     // Corner handles.
                     repeat c in 0..4 {
                         let hx = ax.$k + aw.$k * mod(c, 2)
                         let hy = ay.$k + ah.$k * floor(c / 2)
+                        box { at: hx, hy; size: 10, 10; corner: 3; color: #000000; opacity: if(contrast_on, 100%, 0%) }
                         box { at: hx, hy; size: 8, 8; corner: 2; color: edge_tone }
                     }
                     // The size, under the area (above it near the bottom edge).

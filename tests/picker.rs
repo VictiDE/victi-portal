@@ -337,7 +337,58 @@ fn the_dialogs_on_limen() {
         assert_eq!((r, g, b), want, "the pixel under the point");
         wait_gone(&limen);
 
-        // A screen cast through the impl interface left nothing open.
+        // ── the area and the loupe in light and high contrast ─────────
+        for (scheme, hc, name) in [
+            ("light", false, "light"),
+            ("dark", true, "high-contrast-dark"),
+            ("light", true, "high-contrast-light"),
+        ] {
+            set_theme(dir.path(), scheme, hc);
+            let shot = in_background(&bus.address, async |c| {
+                screenshot(&c, "area2", Some(4)).await
+            });
+            limen.wait_layers("victi-portal", 1);
+            limen.pointer(260.0, 160.0);
+            limen.button(true);
+            limen.pointer(520.0, 330.0);
+            limen.pointer(760.0, 470.0);
+            look(&limen, dir.path(), 1, &format!("region-{name}"));
+            limen.key(&[], ESC);
+            limen.button(false);
+            assert_eq!(
+                shot.join().unwrap().0,
+                1,
+                "Escape cancels the area ({name})"
+            );
+            wait_gone(&limen);
+
+            let pick = in_background(&bus.address, async |c| {
+                portal::call::<(u32, Results)>(
+                    &c,
+                    SCREENSHOT,
+                    "PickColor",
+                    &(
+                        path("/org/freedesktop/portal/desktop/request/t/colour2"),
+                        "org.example.Test",
+                        "",
+                        HashMap::<&str, Value<'_>>::new(),
+                    ),
+                )
+                .await
+                .unwrap()
+            });
+            limen.wait_layers("victi-portal", 1);
+            limen.pointer(410.0, 300.0);
+            limen.key(&[], LEFT);
+            look(&limen, dir.path(), 1, &format!("loupe-{name}"));
+            limen.key(&[], ESC);
+            assert_eq!(
+                pick.join().unwrap().0,
+                1,
+                "Escape cancels the colour ({name})"
+            );
+            wait_gone(&limen);
+        }
         let _ = SCREENCAST;
     }));
     if let Err(panic) = result {
