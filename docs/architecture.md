@@ -12,7 +12,7 @@ Applications ask `xdg-desktop-portal` for things Wayland does not give them dire
 | `org.freedesktop.impl.portal.Screenshot` (version 3) | `victi-portal` | done: non-interactive; interactive (a screen, a window, or an area dragged on a frozen frame; `target` 1, 2, 4); `PickColor` under a loupe |
 | `org.freedesktop.impl.portal.Access` | `victi-portal` | done: the scene dialog (the frontend asks it before screenshots and wallpapers) |
 | `org.freedesktop.impl.portal.Inhibit` | `victi-portal` | done: suspend and idle (logind, limen's idle inhibitor); logout and user switch have nothing to hold them; monitors hear the lock |
-| `org.freedesktop.impl.portal.Wallpaper` | `victi-portal` | done on the portal's side: copied, previewed, handed to the shell's command, which the shell does not have yet |
+| `org.freedesktop.impl.portal.Wallpaper` | `victi-portal` | done: copied, previewed, handed to `victi-shell msg wallpaper set` (see Wallpaper below for the arguments) |
 | `org.freedesktop.impl.portal.Settings` (version 2) | `victi-portal` | done: `ReadAll`, `Read`, `SettingChanged`; colour scheme, accent, contrast, reduced motion, and the `org.gnome.desktop.interface` keys that map (below) |
 | `org.freedesktop.impl.portal.Notification` | `xdg-desktop-portal-gtk` | it sends to `org.freedesktop.Notifications`: the shell's notifications (tested) |
 | `org.freedesktop.impl.portal.RemoteDesktop` | nobody | designed below: needs a virtual pointer in limen |
@@ -250,7 +250,7 @@ The logind bus is the system bus, or `VICTI_PORTAL_LOGIND_BUS`. A part that cann
 
 ## Wallpaper
 
-`SetWallpaperURI` takes a `file://` picture, copies it to `$XDG_DATA_HOME/victi/wallpapers/` (the application's file may go away, or be in its sandbox), shows it in the Access dialog when the application asks for a preview (`show-preview`), and runs the `wallpaper` command of `portal.toml` (`VICTI_PORTAL_WALLPAPER`) with the copy's path and `background`, `lockscreen` or `both` (`set-on`, default `both`); its exit status is the answer. The default is `victi-shell msg wallpaper set PATH TARGET`, which victi-shell does not have yet (its `msg` has `bar`, `launcher`, `notifications`): until it does, the request fails (response 2) and the log says why. The frontend asks Access ("Allow Apps to Set Backgrounds?") before it calls the backend, the first time.
+`SetWallpaperURI` takes a `file://` picture, copies it to `$XDG_DATA_HOME/victi/wallpapers/` (the application's file may go away, or be in its sandbox), shows it in the Access dialog when the application asks for a preview (`show-preview`), and runs the `wallpaper` command of `portal.toml` (`VICTI_PORTAL_WALLPAPER`) with the copy's path and `background`, `lockscreen` or `both` (`set-on`, default `both`); its exit status is the answer. The default is `victi-shell msg wallpaper set PATH TARGET`. victi-shell has that order, but its form is `wallpaper set PATH [FIT] [OUTPUT]` (supervisor/src/control.rs): `background`, `lockscreen` and `both` are not fits, so the shell reads the target as the name of an output. The two have not been run together; until the shell takes a target (or `portal.toml`'s `wallpaper` names a command that does), do not expect the wallpaper to change. The frontend asks Access ("Allow Apps to Set Backgrounds?") before it calls the backend, the first time.
 
 ## Notification
 
