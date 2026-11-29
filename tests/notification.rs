@@ -91,7 +91,10 @@ fn notifications_go_to_the_shell_through_the_gtk_portal() {
         dir.path(),
         &bus.address,
         Some(&limen.socket),
-        &[("VICTI_PORTAL_SOURCE", "output")],
+        &[
+            ("VICTI_PORTAL_SOURCE", "output"),
+            ("VICTI_PORTAL_UNATTENDED", "1"),
+        ],
         "portal.log",
     );
     // The gtk backend, started by hand: the private bus activates nothing.

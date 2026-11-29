@@ -69,7 +69,7 @@ fn in_background<T: Send + 'static>(
     let bus = bus.to_string();
     std::thread::spawn(move || {
         async_io::block_on(async move {
-            let client = portal::connect(&bus).await;
+            let client = portal::connect_frontend(&bus).await;
             f(client).await
         })
     })
@@ -187,7 +187,7 @@ fn the_dialogs_on_limen() {
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         async_io::block_on(async {
-            let client = portal::connect(&bus.address).await;
+            let client = portal::connect_frontend(&bus.address).await;
             portal::wait_owner(&client, BUS_NAME).await;
         });
 

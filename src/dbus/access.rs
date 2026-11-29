@@ -68,65 +68,70 @@ impl Access {
         body: String,
         options: HashMap<String, OwnedValue>,
         #[zbus(connection)] conn: &zbus::Connection,
-    ) -> (u32, Results) {
-        tracing::info!(app_id, title, "AccessDialog");
-        let choices: Vec<Choice> = option(&options, "choices").unwrap_or_default();
-        let (toggles, initial) = read_choices(&choices);
-        let question = AccessQuestion {
-            app_id,
-            title,
-            subtitle,
-            body,
-            icon: option(&options, "icon").unwrap_or_default(),
-            grant_label: option(&options, "grant_label").unwrap_or_default(),
-            deny_label: option(&options, "deny_label").unwrap_or_default(),
-            toggles,
-            picture: None,
-        };
-        let answer = match self.portal.config.access_answer() {
-            Some(granted) => {
-                tracing::info!(granted, "Access answered as configured");
-                Ok(crate::picker::AccessAnswer {
-                    granted,
-                    toggles: Vec::new(),
-                })
-            }
-            None if self.portal.locked().await => {
-                Err(anyhow::anyhow!("the session is locked: no dialog is shown"))
-            }
-            None => {
-                let request = RequestGuard::new(conn, &handle).await;
-                let cancel = Cancel(Arc::clone(&request.cancelled));
-                let answer = self.portal.ui.access(question, cancel).await;
-                request.finish().await;
-                answer
-            }
-        };
-        match answer {
-            Ok(a) if a.granted => {
-                // Every choice: the switches as left, the rest as they came.
-                let picked: Vec<(String, String)> = initial
-                    .into_iter()
-                    .map(|(id, v)| {
-                        let v = a
-                            .toggles
-                            .iter()
-                            .find(|(t, _)| *t == id)
-                            .map(|(_, v)| v.clone())
-                            .unwrap_or(v);
-                        (id, v)
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<(u32, Results)> {
+        super::from_frontend(conn, &header).await?;
+        Ok(async {
+            tracing::info!(app_id, title, "AccessDialog");
+            let choices: Vec<Choice> = option(&options, "choices").unwrap_or_default();
+            let (toggles, initial) = read_choices(&choices);
+            let question = AccessQuestion {
+                app_id,
+                title,
+                subtitle,
+                body,
+                icon: option(&options, "icon").unwrap_or_default(),
+                grant_label: option(&options, "grant_label").unwrap_or_default(),
+                deny_label: option(&options, "deny_label").unwrap_or_default(),
+                toggles,
+                picture: None,
+            };
+            let answer = match self.portal.config.access_answer() {
+                _ if self.portal.locked().await => {
+                    Err(anyhow::anyhow!("the session is locked: no dialog is shown"))
+                }
+                Some(granted) => {
+                    tracing::info!(granted, "Access answered as configured");
+                    Ok(crate::picker::AccessAnswer {
+                        granted,
+                        toggles: Vec::new(),
                     })
-                    .collect();
-                let mut results = Results::new();
-                results.insert("choices".into(), value(picked));
-                (SUCCESS, results)
-            }
-            Ok(_) => (CANCELLED, Results::new()),
-            Err(err) => {
-                tracing::warn!("AccessDialog failed: {err:#}");
-                (OTHER, Results::new())
+                }
+                None => {
+                    let request = RequestGuard::new(conn, &handle).await;
+                    let cancel = Cancel(Arc::clone(&request.cancelled));
+                    let answer = self.portal.ui.access(question, cancel).await;
+                    request.finish().await;
+                    answer
+                }
+            };
+            match answer {
+                Ok(a) if a.granted => {
+                    // Every choice: the switches as left, the rest as they came.
+                    let picked: Vec<(String, String)> = initial
+                        .into_iter()
+                        .map(|(id, v)| {
+                            let v = a
+                                .toggles
+                                .iter()
+                                .find(|(t, _)| *t == id)
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or(v);
+                            (id, v)
+                        })
+                        .collect();
+                    let mut results = Results::new();
+                    results.insert("choices".into(), value(picked));
+                    (SUCCESS, results)
+                }
+                Ok(_) => (CANCELLED, Results::new()),
+                Err(err) => {
+                    tracing::warn!("AccessDialog failed: {err:#}");
+                    (OTHER, Results::new())
+                }
             }
         }
+        .await)
     }
 }
 

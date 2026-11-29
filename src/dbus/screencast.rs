@@ -41,6 +41,7 @@ impl ScreenCast {
 
 #[interface(name = "org.freedesktop.impl.portal.ScreenCast")]
 impl ScreenCast {
+    #[allow(clippy::too_many_arguments)]
     async fn create_session(
         &self,
         handle: OwnedObjectPath,
@@ -48,37 +49,43 @@ impl ScreenCast {
         app_id: String,
         _options: HashMap<String, OwnedValue>,
         #[zbus(object_server)] server: &ObjectServer,
-    ) -> (u32, Results) {
-        tracing::info!(app_id, session = %session_handle.as_str(), "CreateSession");
-        let _ = handle;
-        let exported = server
-            .at(
-                session_handle.as_ref(),
-                SessionObject {
-                    portal: Arc::clone(&self.portal),
-                    path: session_handle.clone(),
-                },
-            )
-            .await;
-        match exported {
-            Ok(true) => {}
-            Ok(false) => return (OTHER, Results::new()),
-            Err(err) => {
-                tracing::warn!("exporting the session: {err}");
-                return (OTHER, Results::new());
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<(u32, Results)> {
+        super::from_frontend(conn, &header).await?;
+        Ok(async {
+            tracing::info!(app_id, session = %session_handle.as_str(), "CreateSession");
+            let _ = handle;
+            let exported = server
+                .at(
+                    session_handle.as_ref(),
+                    SessionObject {
+                        portal: Arc::clone(&self.portal),
+                        path: session_handle.clone(),
+                    },
+                )
+                .await;
+            match exported {
+                Ok(true) => {}
+                Ok(false) => return (OTHER, Results::new()),
+                Err(err) => {
+                    tracing::warn!("exporting the session: {err}");
+                    return (OTHER, Results::new());
+                }
             }
+            self.portal.sessions.lock().unwrap().insert(
+                session_handle.clone(),
+                CastSession {
+                    app_id,
+                    cursor_mode: cursor_modes::HIDDEN,
+                    ..CastSession::default()
+                },
+            );
+            let mut results = Results::new();
+            results.insert("session_id".into(), value(session_handle.as_str()));
+            (SUCCESS, results)
         }
-        self.portal.sessions.lock().unwrap().insert(
-            session_handle.clone(),
-            CastSession {
-                app_id,
-                cursor_mode: cursor_modes::HIDDEN,
-                ..CastSession::default()
-            },
-        );
-        let mut results = Results::new();
-        results.insert("session_id".into(), value(session_handle.as_str()));
-        (SUCCESS, results)
+        .await)
     }
 
     async fn select_sources(
@@ -87,52 +94,59 @@ impl ScreenCast {
         session_handle: OwnedObjectPath,
         app_id: String,
         options: HashMap<String, OwnedValue>,
-    ) -> (u32, Results) {
-        let types: u32 = option(&options, "types").unwrap_or(0);
-        let multiple: bool = option(&options, "multiple").unwrap_or(false);
-        let cursor_mode: u32 = option(&options, "cursor_mode").unwrap_or(cursor_modes::HIDDEN);
-        let persist_mode: u32 = option(&options, "persist_mode").unwrap_or(persist::NONE);
-        let restore = options
-            .get("restore_data")
-            .and_then(|v| restore::decode(&Value::from(v.try_clone().ok()?)));
-        tracing::info!(
-            app_id,
-            types,
-            multiple,
-            cursor_mode,
-            persist_mode,
-            restoring = restore.is_some(),
-            "SelectSources"
-        );
-        let available_types = self.portal.backend.source_types();
-        let available_cursors = self.portal.backend.cursor_modes();
-        if types & !available_types != 0 && types & available_types == 0 {
-            return (OTHER, Results::new());
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<(u32, Results)> {
+        super::from_frontend(conn, &header).await?;
+        Ok(async {
+            let types: u32 = option(&options, "types").unwrap_or(0);
+            let multiple: bool = option(&options, "multiple").unwrap_or(false);
+            let cursor_mode: u32 = option(&options, "cursor_mode").unwrap_or(cursor_modes::HIDDEN);
+            let persist_mode: u32 = option(&options, "persist_mode").unwrap_or(persist::NONE);
+            let restore = options
+                .get("restore_data")
+                .and_then(|v| restore::decode(&Value::from(v.try_clone().ok()?)));
+            tracing::info!(
+                app_id,
+                types,
+                multiple,
+                cursor_mode,
+                persist_mode,
+                restoring = restore.is_some(),
+                "SelectSources"
+            );
+            let available_types = self.portal.backend.source_types();
+            let available_cursors = self.portal.backend.cursor_modes();
+            if types & !available_types != 0 && types & available_types == 0 {
+                return (OTHER, Results::new());
+            }
+            if cursor_mode.count_ones() > 1 || cursor_mode & !available_cursors != 0 {
+                tracing::warn!(cursor_mode, "unsupported cursor mode");
+                return (OTHER, Results::new());
+            }
+            let mut sessions = self.portal.sessions.lock().unwrap();
+            let Some(session) = sessions.get_mut(&session_handle) else {
+                return (OTHER, Results::new());
+            };
+            if session.started {
+                return (OTHER, Results::new());
+            }
+            session.types = types & available_types;
+            session.multiple = multiple;
+            session.cursor_mode = if cursor_mode == 0 {
+                cursor_modes::HIDDEN
+            } else {
+                cursor_mode
+            };
+            session.persist_mode = persist_mode.min(persist::PERSISTENT);
+            session.restore = restore;
+            session.selected = true;
+            (SUCCESS, Results::new())
         }
-        if cursor_mode.count_ones() > 1 || cursor_mode & !available_cursors != 0 {
-            tracing::warn!(cursor_mode, "unsupported cursor mode");
-            return (OTHER, Results::new());
-        }
-        let mut sessions = self.portal.sessions.lock().unwrap();
-        let Some(session) = sessions.get_mut(&session_handle) else {
-            return (OTHER, Results::new());
-        };
-        if session.started {
-            return (OTHER, Results::new());
-        }
-        session.types = types & available_types;
-        session.multiple = multiple;
-        session.cursor_mode = if cursor_mode == 0 {
-            cursor_modes::HIDDEN
-        } else {
-            cursor_mode
-        };
-        session.persist_mode = persist_mode.min(persist::PERSISTENT);
-        session.restore = restore;
-        session.selected = true;
-        (SUCCESS, Results::new())
+        .await)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start(
         &self,
         handle: OwnedObjectPath,
@@ -141,24 +155,29 @@ impl ScreenCast {
         _parent_window: String,
         _options: HashMap<String, OwnedValue>,
         #[zbus(connection)] conn: &zbus::Connection,
-    ) -> (u32, Results) {
-        tracing::info!(app_id, session = %session_handle.as_str(), "Start");
-        let request = RequestGuard::new(conn, &handle).await;
-        let cancel = Cancel(Arc::clone(&request.cancelled));
-        let answer = self.start_inner(&session_handle, cancel).await;
-        let cancelled = request.is_cancelled();
-        request.finish().await;
-        match answer {
-            Ok(Some(results)) if !cancelled => (SUCCESS, results),
-            Ok(_) => {
-                self.portal.close_session(&session_handle, false).await;
-                (CANCELLED, Results::new())
-            }
-            Err(err) => {
-                tracing::warn!("Start failed: {err:#}");
-                (OTHER, Results::new())
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<(u32, Results)> {
+        super::from_frontend(conn, &header).await?;
+        Ok(async {
+            tracing::info!(app_id, session = %session_handle.as_str(), "Start");
+            let request = RequestGuard::new(conn, &handle).await;
+            let cancel = Cancel(Arc::clone(&request.cancelled));
+            let answer = self.start_inner(&session_handle, cancel).await;
+            let cancelled = request.is_cancelled();
+            request.finish().await;
+            match answer {
+                Ok(Some(results)) if !cancelled => (SUCCESS, results),
+                Ok(_) => {
+                    self.portal.close_session(&session_handle, false).await;
+                    (CANCELLED, Results::new())
+                }
+                Err(err) => {
+                    tracing::warn!("Start failed: {err:#}");
+                    (OTHER, Results::new())
+                }
             }
         }
+        .await)
     }
 
     #[zbus(property)]
@@ -184,6 +203,8 @@ impl ScreenCast {
         path: &OwnedObjectPath,
         cancel: Cancel,
     ) -> anyhow::Result<Option<Results>> {
+        // Nothing is shared while the session is locked, restored or not.
+        anyhow::ensure!(!self.portal.locked().await, "the session is locked");
         let (app_id, selection, cursor_mode, persist_mode, restore) = {
             let mut sessions = self.portal.sessions.lock().unwrap();
             let session = sessions
@@ -234,7 +255,6 @@ impl ScreenCast {
                     persist_mode,
                     sources,
                 };
-                anyhow::ensure!(!self.portal.locked().await, "the session is locked");
                 let Some(answer) = self.portal.ui.choose_sources(question, cancel).await? else {
                     return Ok(None);
                 };

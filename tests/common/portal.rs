@@ -54,6 +54,22 @@ pub async fn connect(bus: &str) -> zbus::Connection {
         .unwrap()
 }
 
+/// A connection that owns `org.freedesktop.portal.Desktop`, as
+/// xdg-desktop-portal does: the portal's impl interfaces answer only it.
+/// (Taken over by the next one made, so a test's calls may come from
+/// several.)
+pub async fn connect_frontend(bus: &str) -> zbus::Connection {
+    let conn = connect(bus).await;
+    use zbus::fdo::RequestNameFlags;
+    conn.request_name_with_flags(
+        "org.freedesktop.portal.Desktop",
+        RequestNameFlags::ReplaceExisting | RequestNameFlags::AllowReplacement,
+    )
+    .await
+    .unwrap();
+    conn
+}
+
 pub async fn has_owner(client: &zbus::Connection, name: &str) -> bool {
     let dbus = zbus::fdo::DBusProxy::new(client).await.unwrap();
     dbus.name_has_owner(name.try_into().unwrap())

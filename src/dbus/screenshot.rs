@@ -62,8 +62,9 @@ impl Screenshot {
         target: Option<u32>,
         cancel: Cancel,
     ) -> anyhow::Result<Option<RgbaImage>> {
+        // Nothing is taken while the session is locked.
+        anyhow::ensure!(!self.portal.locked().await, "the session is locked");
         if interactive {
-            anyhow::ensure!(!self.portal.locked().await, "the session is locked");
             return self
                 .portal
                 .ui
@@ -84,9 +85,8 @@ impl Screenshot {
         let Some(image) = self.take(app_id, interactive, target, cancel).await? else {
             return Ok(None);
         };
-        let dir = self.portal.config.screenshot_dir();
-        let path = unique_path(&dir, &screenshot_name(now_unix()));
-        image.save_png(&path)?;
+        let dir = self.portal.config.screenshot_dir()?;
+        let path = save_new(&image, &dir, &screenshot_name(now_unix()))?;
         Ok(Some(path))
     }
 }
@@ -100,37 +100,42 @@ impl Screenshot {
         _parent_window: String,
         options: HashMap<String, OwnedValue>,
         #[zbus(connection)] conn: &zbus::Connection,
-    ) -> (u32, Results) {
-        let interactive: bool = option(&options, "interactive").unwrap_or(false);
-        let target: Option<u32> = option(&options, "target");
-        tracing::info!(app_id, interactive, ?target, "Screenshot");
-        if let Some(t) = target
-            && t & TARGETS == 0
-        {
-            tracing::warn!(target = t, "a screenshot target this portal does not offer");
-            return (OTHER, Results::new());
-        }
-        let request = RequestGuard::new(conn, &handle).await;
-        let cancel = Cancel(Arc::clone(&request.cancelled));
-        let result = self
-            .screenshot_inner(app_id, interactive, target, cancel)
-            .await;
-        let cancelled = request.is_cancelled();
-        request.finish().await;
-        match result {
-            Ok(Some(_)) | Ok(None) if cancelled => (CANCELLED, Results::new()),
-            Ok(None) => (CANCELLED, Results::new()),
-            Ok(Some(path)) => {
-                tracing::info!(path = %path.display(), "screenshot written");
-                let mut results = Results::new();
-                results.insert("uri".into(), value(file_uri(&path)));
-                (SUCCESS, results)
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<(u32, Results)> {
+        super::from_frontend(conn, &header).await?;
+        Ok(async {
+            let interactive: bool = option(&options, "interactive").unwrap_or(false);
+            let target: Option<u32> = option(&options, "target");
+            tracing::info!(app_id, interactive, ?target, "Screenshot");
+            if let Some(t) = target
+                && t & TARGETS == 0
+            {
+                tracing::warn!(target = t, "a screenshot target this portal does not offer");
+                return (OTHER, Results::new());
             }
-            Err(err) => {
-                tracing::warn!("Screenshot failed: {err:#}");
-                (OTHER, Results::new())
+            let request = RequestGuard::new(conn, &handle).await;
+            let cancel = Cancel(Arc::clone(&request.cancelled));
+            let result = self
+                .screenshot_inner(app_id, interactive, target, cancel)
+                .await;
+            let cancelled = request.is_cancelled();
+            request.finish().await;
+            match result {
+                Ok(Some(_)) | Ok(None) if cancelled => (CANCELLED, Results::new()),
+                Ok(None) => (CANCELLED, Results::new()),
+                Ok(Some(path)) => {
+                    tracing::info!(path = %path.display(), "screenshot written");
+                    let mut results = Results::new();
+                    results.insert("uri".into(), value(file_uri(&path)));
+                    (SUCCESS, results)
+                }
+                Err(err) => {
+                    tracing::warn!("Screenshot failed: {err:#}");
+                    (OTHER, Results::new())
+                }
             }
         }
+        .await)
     }
 
     async fn pick_color(
@@ -140,30 +145,35 @@ impl Screenshot {
         _parent_window: String,
         _options: HashMap<String, OwnedValue>,
         #[zbus(connection)] conn: &zbus::Connection,
-    ) -> (u32, Results) {
-        tracing::info!(app_id, "PickColor");
-        let request = RequestGuard::new(conn, &handle).await;
-        let cancel = Cancel(Arc::clone(&request.cancelled));
-        let result = if self.portal.locked().await {
-            Err(anyhow::anyhow!("the session is locked"))
-        } else {
-            self.portal.ui.pick_color(app_id, cancel).await
-        };
-        let cancelled = request.is_cancelled();
-        request.finish().await;
-        match result {
-            Ok(Some(_)) if cancelled => (CANCELLED, Results::new()),
-            Ok(Some([r, g, b])) => {
-                let mut results = Results::new();
-                results.insert("color".into(), value((r, g, b)));
-                (SUCCESS, results)
-            }
-            Ok(None) => (CANCELLED, Results::new()),
-            Err(err) => {
-                tracing::warn!("PickColor failed: {err:#}");
-                (OTHER, Results::new())
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<(u32, Results)> {
+        super::from_frontend(conn, &header).await?;
+        Ok(async {
+            tracing::info!(app_id, "PickColor");
+            let request = RequestGuard::new(conn, &handle).await;
+            let cancel = Cancel(Arc::clone(&request.cancelled));
+            let result = if self.portal.locked().await {
+                Err(anyhow::anyhow!("the session is locked"))
+            } else {
+                self.portal.ui.pick_color(app_id, cancel).await
+            };
+            let cancelled = request.is_cancelled();
+            request.finish().await;
+            match result {
+                Ok(Some(_)) if cancelled => (CANCELLED, Results::new()),
+                Ok(Some([r, g, b])) => {
+                    let mut results = Results::new();
+                    results.insert("color".into(), value((r, g, b)));
+                    (SUCCESS, results)
+                }
+                Ok(None) => (CANCELLED, Results::new()),
+                Err(err) => {
+                    tracing::warn!("PickColor failed: {err:#}");
+                    (OTHER, Results::new())
+                }
             }
         }
+        .await)
     }
 
     #[zbus(property)]
@@ -206,17 +216,22 @@ pub fn screenshot_name(unix: u64) -> String {
     )
 }
 
-/// `dir/name`, or `dir/name (2)`, ... if taken.
-fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    let first = dir.join(name);
-    if !first.exists() {
-        return first;
-    }
+/// Writes `image` as `dir/name`, or `dir/name (2)`, ... if taken: always a
+/// new file (created exclusively, so never through a symbolic link planted
+/// there), readable by the user only.
+fn save_new(image: &RgbaImage, dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
     let stem = name.trim_end_matches(".png");
-    (2..)
-        .map(|n| dir.join(format!("{stem} ({n}).png")))
-        .find(|p| !p.exists())
-        .unwrap()
+    for n in 1..10_000 {
+        let path = if n == 1 {
+            dir.join(name)
+        } else {
+            dir.join(format!("{stem} ({n}).png"))
+        };
+        if image.save_png_new(&path)? {
+            return Ok(path);
+        }
+    }
+    anyhow::bail!("no free name for a screenshot in {}", dir.display())
 }
 
 /// A `file://` URI with the path percent-encoded.
@@ -236,6 +251,29 @@ pub fn file_uri(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_planted_link_is_not_written_through() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("victi-portal-shots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep me").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join("shot.png")).unwrap();
+        let image = RgbaImage {
+            width: 1,
+            height: 1,
+            pixels: vec![1, 2, 3, 255],
+        };
+        let path = save_new(&image, &dir, "shot.png").unwrap();
+        assert_eq!(path, dir.join("shot (2).png"));
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(RgbaImage::load_png(&path).unwrap(), image);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn names_and_uris() {

@@ -104,6 +104,7 @@ impl Backend for FakeBackend {
 }
 
 struct Fixture {
+    bus_address: String,
     _dir: TestDir,
     _bus: Bus,
     _service: zbus::Connection,
@@ -189,12 +190,16 @@ async fn fixture_opts(name: &str, opts: Opts<'_>) -> Fixture {
         services.lock = lock;
     }
     let (service, _) = dbus::serve_with(builder, services, config).await.unwrap();
+    // As xdg-desktop-portal: the impl interfaces answer only its name's owner.
     let client = zbus::connection::Builder::address(bus.address.as_str())
+        .unwrap()
+        .name("org.freedesktop.portal.Desktop")
         .unwrap()
         .build()
         .await
         .unwrap();
     Fixture {
+        bus_address: bus.address.clone(),
         _dir: dir,
         _bus: bus,
         _service: service,
@@ -1267,7 +1272,7 @@ fn no_dialog_while_the_session_is_locked() {
         )
         .await;
         assert_eq!(code, 2, "no interactive screenshot while locked");
-        // Not interactive: no dialog is needed (the frontend asked Access).
+        // Not interactive either: nothing is taken while locked.
         let (code, _) = call(
             &f,
             SCREENSHOT,
@@ -1280,12 +1285,121 @@ fn no_dialog_while_the_session_is_locked() {
             ),
         )
         .await;
-        assert_eq!(code, 0);
+        assert_eq!(code, 2);
         let a = asked.lock().unwrap();
         assert!(
             a.casts.is_empty() && a.shots.is_empty(),
             "nothing was asked"
         );
         assert!(f.backend.record.lock().unwrap().started.is_empty());
+    });
+}
+
+#[test]
+fn only_the_frontend_may_call() {
+    async_io::block_on(async {
+        let f = fixture("stranger", None).await;
+        // The frontend (the fixture's client) starts a cast.
+        let (session, (code, _)) = cast(&f, 1, HashMap::new()).await;
+        assert_eq!(code, 0);
+        // Any other process of the session is refused, on every interface.
+        let stranger = zbus::connection::Builder::address(f.bus_address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let denied = |r: zbus::Result<(u32, Results)>| match r {
+            Err(zbus::Error::MethodError(name, _, _)) => {
+                assert_eq!(name.as_str(), "org.freedesktop.DBus.Error.AccessDenied")
+            }
+            other => panic!("not refused: {other:?}"),
+        };
+        let proxy = |iface: &'static str| {
+            let stranger = stranger.clone();
+            async move {
+                zbus::Proxy::new(&stranger, BUS_NAME, OBJECT_PATH, iface)
+                    .await
+                    .unwrap()
+            }
+        };
+        let shot = proxy(SCREENSHOT).await;
+        denied(
+            shot.call(
+                "Screenshot",
+                &(
+                    path("/org/freedesktop/portal/desktop/request/x/1"),
+                    "org.example.Evil",
+                    "",
+                    HashMap::from([("interactive", Value::from(true))]),
+                ),
+            )
+            .await,
+        );
+        denied(
+            shot.call(
+                "PickColor",
+                &(
+                    path("/org/freedesktop/portal/desktop/request/x/2"),
+                    "org.example.Evil",
+                    "",
+                    HashMap::<&str, Value<'_>>::new(),
+                ),
+            )
+            .await,
+        );
+        let cast_proxy = proxy(SCREENCAST).await;
+        denied(
+            cast_proxy
+                .call(
+                    "CreateSession",
+                    &(
+                        path("/org/freedesktop/portal/desktop/request/x/3"),
+                        path("/org/freedesktop/portal/desktop/session/x/3"),
+                        "org.example.Evil",
+                        HashMap::<&str, Value<'_>>::new(),
+                    ),
+                )
+                .await,
+        );
+        let access = proxy("org.freedesktop.impl.portal.Access").await;
+        denied(
+            access
+                .call(
+                    "AccessDialog",
+                    &(
+                        path("/org/freedesktop/portal/desktop/request/x/4"),
+                        "org.example.Evil",
+                        "",
+                        "t",
+                        "s",
+                        "b",
+                        HashMap::<&str, Value<'_>>::new(),
+                    ),
+                )
+                .await,
+        );
+        // Nor can it end another application's session.
+        let session_proxy = zbus::Proxy::new(
+            &stranger,
+            BUS_NAME,
+            path(&session),
+            "org.freedesktop.impl.portal.Session",
+        )
+        .await
+        .unwrap();
+        match session_proxy.call::<_, _, ()>("Close", &()).await {
+            Err(zbus::Error::MethodError(name, _, _)) => {
+                assert_eq!(name.as_str(), "org.freedesktop.DBus.Error.AccessDenied")
+            }
+            other => panic!("not refused: {other:?}"),
+        }
+        assert!(
+            f.backend.record.lock().unwrap().stopped.is_empty(),
+            "the session goes on"
+        );
+        assert!(
+            !f.shots.exists() || std::fs::read_dir(&f.shots).unwrap().next().is_none(),
+            "no screenshot was written"
+        );
     });
 }

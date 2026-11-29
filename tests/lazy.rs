@@ -44,11 +44,14 @@ fn settings_answer_without_a_compositor_or_pipewire() {
         dir.path(),
         &bus.address,
         Some(&nowhere),
-        &[("VICTI_PORTAL_SOURCE", "output")],
+        &[
+            ("VICTI_PORTAL_SOURCE", "output"),
+            ("VICTI_PORTAL_UNATTENDED", "1"),
+        ],
         "portal.log",
     );
     async_io::block_on(async {
-        let client = portal::connect(&bus.address).await;
+        let client = portal::connect_frontend(&bus.address).await;
         portal::wait_owner(&client, BUS_NAME).await;
         let v: OwnedValue = portal::call(
             &client,
@@ -125,13 +128,16 @@ fn pipewire_comes_and_goes() {
         &bus.address,
         Some(&limen.socket),
         // The configured choice: no picker in this test.
-        &[("VICTI_PORTAL_SOURCE", "output")],
+        &[
+            ("VICTI_PORTAL_SOURCE", "output"),
+            ("VICTI_PORTAL_UNATTENDED", "1"),
+        ],
         "portal.log",
     );
     let log = dir.path().join("portal.log");
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         async_io::block_on(async {
-            let client = portal::connect(&bus.address).await;
+            let client = portal::connect_frontend(&bus.address).await;
             portal::wait_owner(&client, BUS_NAME).await;
 
             // No PipeWire: a screenshot works, a screen cast is an error.

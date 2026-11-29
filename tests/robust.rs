@@ -81,7 +81,10 @@ fn spawn_portal(
         dir,
         bus,
         Some(&limen.socket),
-        &[("VICTI_PORTAL_SOURCE", source)],
+        &[
+            ("VICTI_PORTAL_SOURCE", source),
+            ("VICTI_PORTAL_UNATTENDED", "1"),
+        ],
         log,
     )
 }
@@ -146,7 +149,7 @@ fn casts_survive_what_happens_around_them() {
     );
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         async_io::block_on(async {
-            let client = portal::connect(&bus.address).await;
+            let client = portal::connect_frontend(&bus.address).await;
             portal::wait_owner(&client, BUS_NAME).await;
 
             // ── many sessions at once ──────────────────────────────────
@@ -306,7 +309,7 @@ fn casts_survive_what_happens_around_them() {
 
         // ── limen restarting ───────────────────────────────────────────
         async_io::block_on(async {
-            let client = portal::connect(&bus.address).await;
+            let client = portal::connect_frontend(&bus.address).await;
             let screens = || HashMap::from([("types", Value::from(1u32))]);
             let (session, (code, _)) = portal::cast(&client, "r1", screens()).await;
             assert_eq!(code, 0);
@@ -318,7 +321,7 @@ fn casts_survive_what_happens_around_them() {
         });
         let limen2 = Limen::start(&bin, dir.path(), &bus.address);
         async_io::block_on(async {
-            let client = portal::connect(&bus.address).await;
+            let client = portal::connect_frontend(&bus.address).await;
             let screens = || {
                 HashMap::from([
                     ("types", Value::from(1u32)),

@@ -202,6 +202,7 @@ fn applications_cast_through_xdg_desktop_portal() {
         // The configured choice: no picker in this test (tests/picker.rs
         // has the dialogs).
         .env("VICTI_PORTAL_SOURCE", "output")
+        .env("VICTI_PORTAL_UNATTENDED", "1")
         .stdin(Stdio::null())
         .stderr(std::fs::File::create(dir.path().join("victi-portal.log")).unwrap());
     let portal = Process::spawn("victi-portal", &mut command);

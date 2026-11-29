@@ -44,13 +44,16 @@ fn the_pointer_as_stream_metadata() {
         dir.path(),
         &bus.address,
         Some(&limen.socket),
-        &[("VICTI_PORTAL_SOURCE", "output")],
+        &[
+            ("VICTI_PORTAL_SOURCE", "output"),
+            ("VICTI_PORTAL_UNATTENDED", "1"),
+        ],
         "portal.log",
     );
     let log = dir.path().join("portal.log");
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let node = async_io::block_on(async {
-            let client = portal::connect(&bus.address).await;
+            let client = portal::connect_frontend(&bus.address).await;
             portal::wait_owner(&client, BUS_NAME).await;
             let options = HashMap::from([
                 ("types", Value::from(1u32)),

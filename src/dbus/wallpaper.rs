@@ -137,6 +137,7 @@ impl Wallpaper {
         target: &str,
         cancel: Cancel,
     ) -> anyhow::Result<bool> {
+        anyhow::ensure!(!self.portal.locked().await, "the session is locked");
         let from = uri_to_path(uri).ok_or_else(|| anyhow::anyhow!("not a local file: {uri}"))?;
         let dir = self
             .portal
@@ -150,7 +151,6 @@ impl Wallpaper {
             let granted = match self.portal.config.access_answer() {
                 Some(g) => g,
                 None => {
-                    anyhow::ensure!(!self.portal.locked().await, "the session is locked");
                     let question = AccessQuestion {
                         app_id: app_id.clone(),
                         title: "Set as the wallpaper?".into(),
@@ -190,6 +190,7 @@ impl Wallpaper {
 
 #[interface(name = "org.freedesktop.impl.portal.Wallpaper")]
 impl Wallpaper {
+    #[allow(clippy::too_many_arguments)]
     #[zbus(name = "SetWallpaperURI")]
     async fn set_wallpaper_uri(
         &self,
@@ -199,28 +200,33 @@ impl Wallpaper {
         uri: String,
         options: HashMap<String, OwnedValue>,
         #[zbus(connection)] conn: &zbus::Connection,
-    ) -> u32 {
-        let preview: bool = option(&options, "show-preview").unwrap_or(false);
-        let target: String = option(&options, "set-on").unwrap_or_else(|| "both".to_string());
-        let target = match target.as_str() {
-            "background" | "lockscreen" | "both" => target,
-            _ => "both".to_string(),
-        };
-        tracing::info!(app_id, uri, preview, target, "SetWallpaperURI");
-        let request = RequestGuard::new(conn, &handle).await;
-        let cancel = Cancel(Arc::clone(&request.cancelled));
-        let result = self.set(app_id, &uri, preview, &target, cancel).await;
-        let cancelled = request.is_cancelled();
-        request.finish().await;
-        match result {
-            Ok(_) if cancelled => CANCELLED,
-            Ok(true) => SUCCESS,
-            Ok(false) => CANCELLED,
-            Err(err) => {
-                tracing::warn!("SetWallpaperURI failed: {err:#}");
-                OTHER
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<u32> {
+        super::from_frontend(conn, &header).await?;
+        Ok(async {
+            let preview: bool = option(&options, "show-preview").unwrap_or(false);
+            let target: String = option(&options, "set-on").unwrap_or_else(|| "both".to_string());
+            let target = match target.as_str() {
+                "background" | "lockscreen" | "both" => target,
+                _ => "both".to_string(),
+            };
+            tracing::info!(app_id, uri, preview, target, "SetWallpaperURI");
+            let request = RequestGuard::new(conn, &handle).await;
+            let cancel = Cancel(Arc::clone(&request.cancelled));
+            let result = self.set(app_id, &uri, preview, &target, cancel).await;
+            let cancelled = request.is_cancelled();
+            request.finish().await;
+            match result {
+                Ok(_) if cancelled => CANCELLED,
+                Ok(true) => SUCCESS,
+                Ok(false) => CANCELLED,
+                Err(err) => {
+                    tracing::warn!("SetWallpaperURI failed: {err:#}");
+                    OTHER
+                }
             }
         }
+        .await)
     }
 }
 

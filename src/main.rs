@@ -21,9 +21,14 @@ fn services(backend: Arc<LimenBackend>, config: &Config) -> Services {
         inhibitor: Arc::new(victi_portal::inhibit::Session::from_env()),
         ..Services::configured(backend.clone(), config)
     };
-    if config.source.is_some() {
-        tracing::info!("a source is configured: no picker");
+    if config.unattended() {
+        tracing::warn!(
+            "unattended: nobody is asked, any application can capture the screen unseen"
+        );
         return configured;
+    }
+    if config.source.is_some() {
+        tracing::warn!("source is set but unattended is not: the picker asks all the same");
     }
     #[cfg(feature = "picker")]
     {
@@ -77,7 +82,7 @@ fn main() -> anyhow::Result<()> {
                      DIR holds victi.toml and limen.toml (the theme), and portal.toml; default\n\
                      $VICTI_CONFIG_DIR, else ~/.config/victi.\n\
                      The dialogs' scenes: $VICTI_SCENES/portal/, else PREFIX/share/victi/scenes/portal/.\n\
-                     Environment: VICTI_PORTAL_SOURCE (no picker), VICTI_PORTAL_ACCESS,\n\
+                     Environment: VICTI_PORTAL_UNATTENDED=1 and VICTI_PORTAL_SOURCE (no dialogs), VICTI_PORTAL_ACCESS,\n\
                      VICTI_PORTAL_INDICATOR, VICTI_PORTAL_WALLPAPER, VICTI_PORTAL_LOGIND_BUS,\n\
                      VICTI_PORTAL_SCREENSHOT_DIR, VICTI_PORTAL_MAX_FRAMERATE, VICTI_PORTAL_NO_DMABUF,\n\
                      VICTI_PORTAL_LOG.",

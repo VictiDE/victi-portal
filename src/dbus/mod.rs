@@ -38,6 +38,46 @@ use crate::{
 pub const BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.victi";
 pub const OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
 
+/// The frontend's bus name: only its owner may call the impl interfaces.
+pub const FRONTEND: &str = "org.freedesktop.portal.Desktop";
+
+/// Refuses a call that does not come from xdg-desktop-portal: the caller's
+/// unique name must own [`FRONTEND`]. Flatpak's D-Bus proxy already keeps
+/// sandboxed applications away from `org.freedesktop.impl.portal.*`; this
+/// keeps out the session's other processes too, so that no request skips
+/// the frontend's own checks (the permission store, Access before a
+/// non-interactive screenshot) or claims another application's app id.
+pub async fn from_frontend(
+    conn: &zbus::Connection,
+    header: &zbus::message::Header<'_>,
+) -> zbus::fdo::Result<()> {
+    let Some(sender) = header.sender() else {
+        return Err(zbus::fdo::Error::AccessDenied(
+            "a call with no sender".into(),
+        ));
+    };
+    let dbus = zbus::fdo::DBusProxy::new(conn).await?;
+    let owner = dbus
+        .get_name_owner(zbus::names::BusName::try_from(FRONTEND).expect("a bus name"))
+        .await
+        .ok();
+    if owner
+        .as_ref()
+        .is_some_and(|o| o.as_str() == sender.as_str())
+    {
+        return Ok(());
+    }
+    let member = header.member().map(|m| m.to_string()).unwrap_or_default();
+    tracing::warn!(
+        sender = sender.as_str(),
+        member,
+        "refused a call that does not come from xdg-desktop-portal"
+    );
+    Err(zbus::fdo::Error::AccessDenied(format!(
+        "only {FRONTEND} may call this"
+    )))
+}
+
 /// Response codes of portal requests.
 pub mod response {
     pub const SUCCESS: u32 = 0;
@@ -140,15 +180,12 @@ impl Portal {
         })
     }
 
-    /// Whether a dialog must not be shown now: the session is locked and
-    /// the `Ui` would ask someone.
+    /// Whether the session is locked: then no dialog opens and every
+    /// capture request (and Access, and Wallpaper) fails.
     pub async fn locked(&self) -> bool {
-        if !self.ui.interactive() {
-            return false;
-        }
         let locked = self.lock.locked().await;
         if locked {
-            tracing::warn!("the session is locked: no dialog is shown, the request fails");
+            tracing::warn!("the session is locked: the request fails, no dialog opens");
         }
         locked
     }

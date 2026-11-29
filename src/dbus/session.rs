@@ -19,19 +19,28 @@ pub struct SessionObject {
 #[interface(name = "org.freedesktop.impl.portal.Session")]
 impl SessionObject {
     /// The application (through the frontend) ends the session.
-    async fn close(&self) {
-        let portal = Arc::clone(&self.portal);
-        let path = self.path.clone();
-        // Removing this object from inside its own method call would wait
-        // for the call to finish; do it on the side.
-        if let Some(conn) = self.portal.connection.get() {
-            conn.executor()
-                .spawn(
-                    async move { portal.close_session(&path, false).await },
-                    "close session",
-                )
-                .detach();
+    async fn close(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        super::from_frontend(conn, &header).await?;
+        async {
+            let portal = Arc::clone(&self.portal);
+            let path = self.path.clone();
+            // Removing this object from inside its own method call would wait
+            // for the call to finish; do it on the side.
+            if let Some(conn) = self.portal.connection.get() {
+                conn.executor()
+                    .spawn(
+                        async move { portal.close_session(&path, false).await },
+                        "close session",
+                    )
+                    .detach();
+            }
         }
+        .await;
+        Ok(())
     }
 
     /// The backend ended the session.
@@ -44,17 +53,23 @@ impl SessionObject {
     }
 }
 
-/// A request in progress, at the handle xdg-desktop-portal passed. Our
-/// requests answer without user interaction, so `Close` only marks the
-/// request as cancelled.
+/// A request in progress, at the handle xdg-desktop-portal passed. `Close`
+/// marks it as cancelled: a dialog it shows goes away and the request
+/// answers 1.
 pub struct RequestObject {
     pub cancelled: Arc<AtomicBool>,
 }
 
 #[interface(name = "org.freedesktop.impl.portal.Request")]
 impl RequestObject {
-    async fn close(&self) {
+    async fn close(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        super::from_frontend(conn, &header).await?;
         self.cancelled.store(true, Ordering::Relaxed);
+        Ok(())
     }
 }
 

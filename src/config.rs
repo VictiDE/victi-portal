@@ -11,20 +11,26 @@
 //! max_framerate = 60
 //! # Offer dmabufs to PipeWire consumers (default true).
 //! dmabuf = true
-//! # Answer Access dialogs without asking: "grant" or "deny" (default: ask).
+//! # Answer Access dialogs without asking: "deny", or "grant" (only with
+//! # unattended) (default: ask).
 //! access = "ask"
+//! # Ask nobody: any application can capture the screen unseen. Kiosks
+//! # and tests only (default false).
+//! unattended = false
 //! # Run with "on" or "off" when capturing starts or stops ("" for nothing).
 //! indicator = "victi-shell msg bar capture"
 //! # Run with a picture's path and background|lockscreen|both.
 //! wallpaper = "victi-shell msg wallpaper set"
 //! ```
 //!
-//! With `source` set, screen casts, interactive screenshots and colour
-//! picks do not ask either (kiosks, tests): the picker is not shown.
+//! Only with `unattended = true` do screen casts (the configured `source`,
+//! else the first output), interactive screenshots and colour picks not
+//! ask; `source` alone does not turn the picker off.
 //!
 //! Environment: `VICTI_PORTAL_SOURCE`, `VICTI_PORTAL_SCREENSHOT_DIR`,
 //! `VICTI_PORTAL_MAX_FRAMERATE`, `VICTI_PORTAL_NO_DMABUF=1`,
-//! `VICTI_PORTAL_ACCESS`, `VICTI_PORTAL_INDICATOR`, `VICTI_PORTAL_WALLPAPER`.
+//! `VICTI_PORTAL_ACCESS`, `VICTI_PORTAL_UNATTENDED=1`, `VICTI_PORTAL_INDICATOR`,
+//! `VICTI_PORTAL_WALLPAPER`.
 //!
 //! The file sits in the shared settings directory of `victi-config` (the
 //! same one the Settings portal reads `victi.toml` and `limen.toml` from):
@@ -53,6 +59,12 @@ pub struct Config {
     /// `Access` without asking: `"grant"` or `"deny"` (tests, kiosks);
     /// unset (or `"ask"`) shows the dialog.
     pub access: Option<String>,
+    /// Nobody is asked: casts share `source` (else the first output),
+    /// interactive screenshots take the configured output, colours are the
+    /// pixel under the pointer, and `access = "grant"` grants. Any
+    /// application can then capture the screen without the user knowing:
+    /// for kiosks and tests only. Default false.
+    pub unattended: Option<bool>,
     /// Run with `on` or `off` when something starts or stops being
     /// captured; `""` runs nothing. [`Config::load`]'s default is
     /// `victi-shell msg bar capture` (the bar's capture mark).
@@ -123,6 +135,9 @@ impl Config {
         if let Some(v) = var("VICTI_PORTAL_ACCESS") {
             self.access = Some(v);
         }
+        if var("VICTI_PORTAL_UNATTENDED").is_some_and(|v| v == "1") {
+            self.unattended = Some(true);
+        }
         if let Some(v) = var("VICTI_PORTAL_INDICATOR") {
             self.indicator = Some(v);
         }
@@ -146,11 +161,20 @@ impl Config {
             .unwrap_or_else(|| DEFAULT_WALLPAPER.to_string())
     }
 
-    /// The configured `Access` answer: `Some(true)` grant, `Some(false)`
-    /// deny, `None` ask.
+    /// Whether nobody is asked (kiosks, tests): see `unattended`.
+    pub fn unattended(&self) -> bool {
+        self.unattended.unwrap_or(false)
+    }
+
+    /// The configured `Access` answer: `Some(true)` grant (only when
+    /// unattended), `Some(false)` deny, `None` ask.
     pub fn access_answer(&self) -> Option<bool> {
         match self.access.as_deref() {
-            Some("grant") => Some(true),
+            Some("grant") if self.unattended() => Some(true),
+            Some("grant") => {
+                tracing::warn!("access = grant needs unattended = true: asking");
+                None
+            }
             Some("deny") => Some(false),
             Some("ask") | None => None,
             Some(other) => {
@@ -161,20 +185,24 @@ impl Config {
     }
 
     /// Where screenshots go.
-    pub fn screenshot_dir(&self) -> PathBuf {
+    /// Never a shared place: without `HOME` (and no configured or
+    /// `XDG_PICTURES_DIR` folder) there is none, rather than `/tmp`.
+    pub fn screenshot_dir(&self) -> anyhow::Result<PathBuf> {
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from);
         if let Some(dir) = &self.screenshot_dir {
-            if let (Ok(rest), Some(home)) = (dir.strip_prefix("~"), std::env::var_os("HOME")) {
-                return PathBuf::from(home).join(rest);
+            if let Ok(rest) = dir.strip_prefix("~") {
+                let home = home.ok_or_else(|| anyhow::anyhow!("no HOME for {}", dir.display()))?;
+                return Ok(home.join(rest));
             }
-            return dir.clone();
+            return Ok(dir.clone());
         }
         if let Some(dir) = std::env::var_os("XDG_PICTURES_DIR").filter(|d| !d.is_empty()) {
-            return PathBuf::from(dir).join("Screenshots");
+            return Ok(PathBuf::from(dir).join("Screenshots"));
         }
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| "/tmp".into());
-        home.join("Pictures").join("Screenshots")
+        let home = home.ok_or_else(|| anyhow::anyhow!("no HOME: nowhere to keep screenshots"))?;
+        Ok(home.join("Pictures").join("Screenshots"))
     }
 }
 

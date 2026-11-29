@@ -165,7 +165,10 @@ fn inhibiting_suspend_and_idle_through_the_frontend() {
     dir.run();
     let limen = Limen::start(&bin, dir.path(), &bus.address);
     let logind = async_io::block_on(FakeLogind::start(&bus.address));
-    let mut env = vec![("VICTI_PORTAL_SOURCE", "output".to_string())];
+    let mut env = vec![
+        ("VICTI_PORTAL_SOURCE", "output".to_string()),
+        ("VICTI_PORTAL_UNATTENDED", "1".to_string()),
+    ];
     if !hardware() {
         env.push((
             "VK_ICD_FILENAMES",

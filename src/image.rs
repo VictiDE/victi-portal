@@ -57,6 +57,32 @@ impl RgbaImage {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
+        self.write_png(file)
+    }
+
+    /// Writes a new file: never one that is there already (nor what a
+    /// symbolic link there points to), readable by its owner only. `Ok(false)`
+    /// if `path` exists.
+    pub fn save_png_new(&self, path: &Path) -> anyhow::Result<bool> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+        };
+        self.write_png(file)?;
+        Ok(true)
+    }
+
+    fn write_png(&self, file: File) -> anyhow::Result<()> {
         let mut encoder = png::Encoder::new(BufWriter::new(file), self.width, self.height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);

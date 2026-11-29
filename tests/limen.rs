@@ -206,7 +206,10 @@ fn screen_cast_through_pipewire_matches_limens_screenshot() {
         )
         .await
         .unwrap();
+        // The impl interfaces answer only the owner of the frontend's name.
         let client = zbus::connection::Builder::address(bus.address.as_str())
+            .unwrap()
+            .name("org.freedesktop.portal.Desktop")
             .unwrap()
             .build()
             .await
