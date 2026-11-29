@@ -159,7 +159,7 @@ Interactive: the outputs' frames are taken first (before anything of the portal 
 
 Dialogs come one at a time: a request waits for the dialog before it (or for its own cancellation). A request closed by the application (`Request.Close`) takes its dialog away and answers 1.
 
-No dialog opens while the session is locked: limen would not show it (only lock surfaces are drawn, input goes only to the lock), and it would wait behind the lock and appear after the unlock without anybody having asked for anything. A plain Wayland client cannot see the lock, so the portal reads logind's `LockedHint` of its session (`/org/freedesktop/login1/session/auto`; `lock.rs`): while it is set, every capture request fails (response 2), see Consent. A lock program must set the hint for this to work (see What other parts need). Streams already running go on, and show what limen allows while locked: outputs show the lock, windows are black (tested).
+No dialog opens while the session is locked: limen would not show it (only lock surfaces are drawn, input goes only to the lock), and it would wait behind the lock and appear after the unlock without anybody having asked for anything. A plain Wayland client cannot see the lock, so the portal reads logind's `LockedHint` of its session (`lock.rs`), which victi-lock sets once the compositor has confirmed the lock and clears after the unlock: while it is set, every capture request fails (response 2), see Consent. The session is `$XDG_SESSION_ID` when the portal runs inside it (the launcher starts it), else the one `/org/freedesktop/login1/session/auto` names (the caller's, or the user's display session: a portal activated by the user manager); the portal finds its own object path (`Manager.GetSession`), reads the hint afresh for every request there, and hears its change signal (`PropertiesChanged`, which logind sends from that path, not from the `auto` alias). Without a system bus or a logind that answers, the portal behaves as it did before the hint existed: as if unlocked (limen still shows nothing of the session while locked, and gives a dialog no input), and it says so once in its log. Streams already running go on, and show what limen allows while locked: outputs show the lock, windows are black (tested).
 
 ## Consent
 
@@ -246,7 +246,7 @@ Each property sends `org.freedesktop.DBus.Properties.PropertiesChanged` (with it
 | 1 logout | nothing: ending the session is victi-session's, which has no inhibitor |
 | 2 user switch | nothing: logind has none for it, and VictiDE has no switcher |
 
-The logind bus is the system bus, or `VICTI_PORTAL_LOGIND_BUS`. A part that cannot be taken is logged and the rest is held. `CreateMonitor` makes a session that hears `StateChanged` with `screensaver-active` (logind's `LockedHint`, looked at every two seconds while a monitor is open) and `session-state` 1 (running: nothing in VictiDE asks applications whether the session may end, so `QueryEndResponse` has nothing to answer).
+The logind bus is the system bus, or `VICTI_PORTAL_LOGIND_BUS`. A part that cannot be taken is logged and the rest is held. `CreateMonitor` makes a session that hears `StateChanged` with `screensaver-active` (logind's `LockedHint`: on its change signal while a monitor is open, and looked at every 30 s all the same; every two seconds when no signal can be had) and `session-state` 1 (running: nothing in VictiDE asks applications whether the session may end, so `QueryEndResponse` has nothing to answer).
 
 ## Wallpaper
 
@@ -316,8 +316,7 @@ From limen:
 2. **A capture exclusion for the portal's own surfaces** (as `captures: hidden` in scaena's language says for pleamar-wm): a request on a surface, or a layer namespace rule, that leaves it out of output captures. Then the picker's screen cards could be live instead of a picture taken before it opened.
 3. **Smaller captures**: a capture session at a chosen size (`ext-image-copy-capture-v1` has none; a limen option on the session or a downscaled source). Miniatures cost a full-size buffer per window today.
 4. **A virtual pointer** for `RemoteDesktop`: `zwlr_virtual_pointer_manager_v1` (version 2, `create_virtual_pointer_with_output`), restricted from sandboxed clients like `zwp_virtual_keyboard_manager_v1`, its events injected as a real pointer's (through bindings, focus and idleness).
-5. **The lock state for privileged clients**, if victi-lock does not set logind's hint: an event telling `session_locked` / `session_unlocked` to clients other than the window manager (or limen setting `LockedHint` itself).
-6. A focused-window hint outside the window manager (`ext-foreign-toplevel-list-v1` has no state), for Screenshot's `target` 8 (the active window); metator's socket has it (`focus`) and could be used instead.
+5. A focused-window hint outside the window manager (`ext-foreign-toplevel-list-v1` has no state), for Screenshot's `target` 8 (the active window); metator's socket has it (`focus`) and could be used instead.
 
 From metator (its socket, `docs/ipc.md`), for `GlobalShortcuts`:
 
@@ -334,10 +333,9 @@ From scaena (the embedding, `victi/library.md`):
 From victi-shell:
 
 1. **`victi-shell msg wallpaper set PATH background|lockscreen|both`**: the command the Wallpaper portal runs (exit status 0 when set). Not on main.
-2. **victi-lock setting logind's `LockedHint`** (`org.freedesktop.login1.Session.SetLockedHint(true)` once `locked`, `false` after the unlock), so that the portal shows no dialog while locked and `Inhibit` monitors hear `screensaver-active`.
-3. The bar reading `org.victi.portal.Captures1` for the indicator's tooltip and a "Stop sharing" item calling `Stop` (today the portal lights `capture.active` through `victi-shell msg bar capture on|off`).
-4. The portal's scenes installed with the shell's (`PREFIX/share/victi/scenes/portal/`), or moved into victi-shell; they import `../lib/`.
-5. In `lib/controls.scn`, the primary `Button` keeps white text on the accent in high contrast (about 3.3:1 on the default accent): a high-contrast primary button could be the text colour on the plate.
+2. The bar reading `org.victi.portal.Captures1` for the indicator's tooltip and a "Stop sharing" item calling `Stop` (today the portal lights `capture.active` through `victi-shell msg bar capture on|off`).
+3. The portal's scenes installed with the shell's (`PREFIX/share/victi/scenes/portal/`), or moved into victi-shell; they import `../lib/`.
+4. In `lib/controls.scn`, the primary `Button` keeps white text on the accent in high contrast (about 3.3:1 on the default accent): a high-contrast primary button could be the text colour on the plate.
 
 ## Open
 
