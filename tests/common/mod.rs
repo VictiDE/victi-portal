@@ -167,6 +167,8 @@ pub fn private_env(command: &mut Command, dir: &Path, bus: &str) {
         // logind's LockedHint is looked for on the private bus, never on
         // the system's.
         .env("VICTI_PORTAL_LOGIND_BUS", bus)
+        // No indicator command unless a test asks for one.
+        .env("VICTI_PORTAL_INDICATOR", "")
         .env("GIO_USE_VFS", "local")
         .env("GVFS_DISABLE_FUSE", "1")
         .env("GVFS_REMOTE_VOLUME_MONITOR_IGNORE", "1")

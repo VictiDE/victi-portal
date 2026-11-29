@@ -13,6 +13,8 @@
 //! dmabuf = true
 //! # Answer Access dialogs without asking: "grant" or "deny" (default: ask).
 //! access = "ask"
+//! # Run with "on" or "off" when capturing starts or stops ("" for nothing).
+//! indicator = "victi-shell msg bar capture"
 //! ```
 //!
 //! With `source` set, screen casts, interactive screenshots and colour
@@ -20,7 +22,7 @@
 //!
 //! Environment: `VICTI_PORTAL_SOURCE`, `VICTI_PORTAL_SCREENSHOT_DIR`,
 //! `VICTI_PORTAL_MAX_FRAMERATE`, `VICTI_PORTAL_NO_DMABUF=1`,
-//! `VICTI_PORTAL_ACCESS`.
+//! `VICTI_PORTAL_ACCESS`, `VICTI_PORTAL_INDICATOR`.
 //!
 //! The file sits in the shared settings directory of `victi-config` (the
 //! same one the Settings portal reads `victi.toml` and `limen.toml` from):
@@ -30,6 +32,10 @@
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+
+/// The indicator command when `portal.toml` names none: the shell's bar
+/// shows its capture mark (`victi-shell msg bar capture on|off`).
+pub const DEFAULT_INDICATOR: &str = "victi-shell msg bar capture";
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -41,9 +47,17 @@ pub struct Config {
     /// `Access` without asking: `"grant"` or `"deny"` (tests, kiosks);
     /// unset (or `"ask"`) shows the dialog.
     pub access: Option<String>,
+    /// Run with `on` or `off` when something starts or stops being
+    /// captured; `""` runs nothing. [`Config::load`]'s default is
+    /// `victi-shell msg bar capture` (the bar's capture mark).
+    pub indicator: Option<String>,
     /// The settings directory asked for (`--config-dir`); not a file key.
     #[serde(skip)]
     pub config_dir: Option<PathBuf>,
+    /// Where remembered choices are kept (`grants`); `None` keeps them in
+    /// memory only. [`Config::load`] sets `$XDG_STATE_HOME/victi/portal`.
+    #[serde(skip)]
+    pub state_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -59,6 +73,10 @@ impl Config {
             _ => Self::default(),
         };
         config.config_dir = dir;
+        config.state_dir = crate::grants::state_dir();
+        if config.indicator.is_none() {
+            config.indicator = Some(DEFAULT_INDICATOR.to_string());
+        }
         config.apply_env(|name| std::env::var(name).ok());
         Ok(config)
     }
@@ -90,6 +108,9 @@ impl Config {
         }
         if let Some(v) = var("VICTI_PORTAL_ACCESS") {
             self.access = Some(v);
+        }
+        if let Some(v) = var("VICTI_PORTAL_INDICATOR") {
+            self.indicator = Some(v);
         }
     }
 

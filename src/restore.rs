@@ -3,8 +3,11 @@
 //! xdg-desktop-portal keeps the restore tokens and the data behind them;
 //! a backend only describes its choice in `Start`'s results as
 //! `restore_data` (`(suv)`: vendor, version, data) and gets that back in a
-//! later `SelectSources`. Ours is vendor `"victi"`, version 1, and the data
-//! is an array of `(u kind, s id, s app_id, s title)`, one per source.
+//! later `SelectSources`. Ours is vendor `"victi"`, version 2: `(s grant,
+//! a(usss) sources)`, the grant that remembers it (`grants`: only a grant
+//! that still exists restores) and per source `(u kind, s id, s app_id,
+//! s title)`. Version 1, the sources alone, is still read (tokens given
+//! before grants existed).
 //!
 //! Restoring: an output is found again by its name; a window by its app id
 //! and title, else by its app id alone (window identifiers do not survive
@@ -19,7 +22,16 @@ use crate::{
 };
 
 pub const VENDOR: &str = "victi";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
+
+/// What a `restore_data` says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Restore {
+    /// Version 1: the sources, with no grant.
+    Sources(Vec<Remembered>),
+    /// Version 2: the grant, and the sources it remembers.
+    Grant(String, Vec<Remembered>),
+}
 
 /// `persist_mode` values.
 pub mod persist {
@@ -42,9 +54,9 @@ pub struct Remembered {
 
 type Record = (u32, String, String, String);
 
-/// The `restore_data` for `sources`.
-pub fn encode(sources: &[SourceInfo]) -> OwnedValue {
-    let records: Vec<Record> = sources
+/// The records of `sources`.
+fn records(sources: &[SourceInfo]) -> Vec<Record> {
+    sources
         .iter()
         .map(|s| {
             (
@@ -54,17 +66,28 @@ pub fn encode(sources: &[SourceInfo]) -> OwnedValue {
                 s.title.clone(),
             )
         })
-        .collect();
-    let data = Value::new(records);
+        .collect()
+}
+
+/// The `restore_data` for `sources`, remembered by `grant`.
+pub fn encode(grant: &str, sources: &[SourceInfo]) -> OwnedValue {
+    let data = Value::new((grant.to_string(), records(sources)));
     let value = Value::from((VENDOR.to_string(), VERSION, data));
     OwnedValue::try_from(value).expect("restore data has no file descriptors")
 }
 
+/// Version 1's `restore_data` (for tests of old tokens).
+pub fn encode_v1(sources: &[SourceInfo]) -> OwnedValue {
+    let data = Value::new(records(sources));
+    let value = Value::from((VENDOR.to_string(), 1u32, data));
+    OwnedValue::try_from(value).expect("restore data has no file descriptors")
+}
+
 /// Reads `restore_data`; `None` if it is not ours or not understood.
-pub fn decode(value: &Value<'_>) -> Option<Vec<Remembered>> {
+pub fn decode(value: &Value<'_>) -> Option<Restore> {
     let (vendor, version, data): (String, u32, OwnedValue) =
         value.try_clone().ok()?.try_into().ok()?;
-    if vendor != VENDOR || version != VERSION {
+    if vendor != VENDOR {
         return None;
     }
     let inner: Value<'_> = (*data).try_clone().ok()?;
@@ -73,7 +96,20 @@ pub fn decode(value: &Value<'_>) -> Option<Vec<Remembered>> {
         Value::Value(boxed) => *boxed,
         other => other,
     };
-    let records: Vec<Record> = inner.try_into().ok()?;
+    match version {
+        1 => {
+            let records: Vec<Record> = inner.try_into().ok()?;
+            Some(Restore::Sources(remembered(records)?))
+        }
+        2 => {
+            let (grant, records): (String, Vec<Record>) = inner.try_into().ok()?;
+            Some(Restore::Grant(grant, remembered(records)?))
+        }
+        _ => None,
+    }
+}
+
+fn remembered(records: Vec<Record>) -> Option<Vec<Remembered>> {
     records
         .into_iter()
         .map(|(kind, id, app_id, title)| {
@@ -136,8 +172,16 @@ mod tests {
             SourceInfo::output("HDMI-A-1"),
             SourceInfo::window("limen-window-3", "foot", "~"),
         ];
-        let value = encode(&sources);
-        let remembered = decode(&value).unwrap();
+        let value = encode("g1", &sources);
+        let Restore::Grant(grant, remembered) = decode(&value).unwrap() else {
+            panic!("not version 2")
+        };
+        assert_eq!(grant, "g1");
+        // Version 1 still reads.
+        assert_eq!(
+            decode(&encode_v1(&sources)),
+            Some(Restore::Sources(remembered.clone()))
+        );
         assert_eq!(
             remembered,
             vec![
@@ -175,7 +219,9 @@ mod tests {
     #[test]
     fn windows_are_found_again_by_app_id_and_title() {
         let before = vec![SourceInfo::window("limen-window-3", "foot", "build")];
-        let remembered = decode(&encode(&before)).unwrap();
+        let Some(Restore::Grant(_, remembered)) = decode(&encode("g", &before)) else {
+            panic!()
+        };
         let now = vec![
             SourceInfo::output("DP-1"),
             SourceInfo::window("limen-window-9", "foot", "other"),
@@ -196,7 +242,9 @@ mod tests {
     #[test]
     fn a_missing_source_restores_nothing() {
         let before = vec![SourceInfo::output("HDMI-A-1"), SourceInfo::output("DP-1")];
-        let remembered = decode(&encode(&before)).unwrap();
+        let Some(Restore::Grant(_, remembered)) = decode(&encode("g", &before)) else {
+            panic!()
+        };
         let now = vec![SourceInfo::output("DP-1")];
         assert_eq!(resolve(&remembered, &now, any()), None);
         // Two remembered but only one allowed now.

@@ -23,8 +23,9 @@ use super::{
 };
 use crate::{
     chooser::Selection,
+    grants::Source,
     picker::{Cancel, CastQuestion},
-    restore::{self, persist},
+    restore::{self, Restore, persist},
     source::{SourceKind, cursor_modes},
 };
 
@@ -202,9 +203,23 @@ impl ScreenCast {
             )
         };
         let sources = self.portal.backend.sources().await?;
-        let restored = restore
+        // A token restores while its grant exists (version 1 tokens, from
+        // before grants, have none to check).
+        let (grant, remembered) = match restore {
+            Some(Restore::Grant(id, sources)) => match self.portal.grants.take(&id, &app_id) {
+                Some(g) => (Some(g.id), Some(sources)),
+                None => {
+                    tracing::info!("the remembered choice was forgotten: asking again");
+                    (None, None)
+                }
+            },
+            Some(Restore::Sources(sources)) => (None, Some(sources)),
+            None => (None, None),
+        };
+        let restored = remembered
             .as_deref()
             .and_then(|r| restore::resolve(r, &sources, selection));
+        let mut grant = if restored.is_some() { grant } else { None };
         let (chosen, cursor_mode, persist_mode) = match restored {
             Some(chosen) => {
                 tracing::info!("restored the previous choice");
@@ -212,7 +227,7 @@ impl ScreenCast {
             }
             None => {
                 let question = CastQuestion {
-                    app_id,
+                    app_id: app_id.clone(),
                     types: selection.types,
                     multiple: selection.multiple,
                     cursor_mode,
@@ -235,6 +250,7 @@ impl ScreenCast {
 
         let mut streams = Vec::new();
         let mut ids = Vec::new();
+        let mut shared = Vec::new();
         for (index, source) in chosen.iter().enumerate() {
             let portal = Arc::clone(&self.portal);
             let closed_path = path.clone();
@@ -258,6 +274,7 @@ impl ScreenCast {
                 Ok((id, started)) => {
                     tracing::info!(node_id = started.node_id, "streaming {}", source.describe());
                     ids.push(id);
+                    shared.push((source.clone(), started.node_id));
                     let mut props: HashMap<String, OwnedValue> = HashMap::new();
                     props.insert("id".into(), value(index.to_string()));
                     props.insert("source_type".into(), value(source.kind.type_bit()));
@@ -280,21 +297,41 @@ impl ScreenCast {
                 }
             }
         }
-        if let Some(session) = self.portal.sessions.lock().unwrap().get_mut(path) {
-            session.streams = ids;
-        } else {
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let leftover = match self.portal.sessions.lock().unwrap().get_mut(path) {
+            Some(session) => {
+                session.streams = ids;
+                session.shared = shared;
+                session.since = since;
+                None
+            }
+            None => Some(ids),
+        };
+        if let Some(ids) = leftover {
             // Closed while starting.
             for id in ids {
                 self.portal.backend.stop_stream(id);
             }
             anyhow::bail!("the session was closed");
         }
+        self.portal.captures_changed().await;
 
         let mut results = Results::new();
         results.insert("streams".into(), value(streams));
         if persist_mode != persist::NONE {
+            let id = match grant.take() {
+                Some(id) => id,
+                None => self.portal.grants.add(
+                    &app_id,
+                    chosen.iter().map(Source::of).collect(),
+                    persist_mode == persist::PERSISTENT,
+                ),
+            };
             results.insert("persist_mode".into(), value(persist_mode));
-            results.insert("restore_data".into(), restore::encode(&chosen));
+            results.insert("restore_data".into(), restore::encode(&id, &chosen));
         } else {
             // Not remembered: say so, or the frontend keeps the asked mode.
             results.insert("persist_mode".into(), value(persist::NONE));

@@ -10,6 +10,7 @@ pub mod chooser;
 pub mod config;
 pub mod dbus;
 pub mod format;
+pub mod grants;
 pub mod image;
 pub mod lock;
 pub mod negotiate;

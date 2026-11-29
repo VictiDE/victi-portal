@@ -9,6 +9,7 @@
 //! `RemoteDesktop` (input injection) is not served yet.
 
 pub mod access;
+pub mod captures;
 pub mod screencast;
 pub mod screenshot;
 pub mod session;
@@ -24,9 +25,11 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use crate::{
     backend::Backend,
     config::Config,
+    grants::Grants,
     lock::{LockState, NeverLocked},
     picker::{Configured, Ui},
-    restore::Remembered,
+    restore::Restore,
+    source::SourceInfo,
 };
 
 pub const BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.victi";
@@ -64,11 +67,15 @@ pub struct CastSession {
     pub multiple: bool,
     pub cursor_mode: u32,
     pub persist_mode: u32,
-    pub restore: Option<Vec<Remembered>>,
+    pub restore: Option<Restore>,
     pub selected: bool,
     pub started: bool,
     /// Backend stream ids.
     pub streams: Vec<u64>,
+    /// What is shared, with each stream's PipeWire node.
+    pub shared: Vec<(SourceInfo, u32)>,
+    /// When the streams started (seconds since 1970).
+    pub since: u64,
 }
 
 /// What the portal is made of: the screen and the questions to the user.
@@ -103,12 +110,19 @@ pub struct Portal {
     pub lock: Arc<dyn LockState>,
     pub config: Config,
     pub sessions: Mutex<HashMap<OwnedObjectPath, CastSession>>,
+    /// Remembered choices.
+    pub grants: Grants,
+    /// Whether the indicator was last told something is captured.
+    indicator_on: std::sync::atomic::AtomicBool,
     pub connection: OnceLock<zbus::Connection>,
 }
 
 impl Portal {
     pub fn new(services: Services, config: Config) -> Arc<Self> {
+        let grants = Grants::open(config.state_dir.as_deref());
         Arc::new(Self {
+            grants,
+            indicator_on: std::sync::atomic::AtomicBool::new(false),
             backend: services.backend,
             ui: services.ui,
             lock: services.lock,
@@ -153,6 +167,80 @@ impl Portal {
                 .await;
         }
         tracing::info!(session = %path.as_str(), "session closed");
+        self.captures_changed().await;
+    }
+
+    /// The sessions changed: the shell hears it (`Captures1`'s properties,
+    /// and the `indicator` command when something starts or stops being
+    /// captured).
+    pub async fn captures_changed(&self) {
+        let active = self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .any(|s| !s.shared.is_empty());
+        let was = self
+            .indicator_on
+            .swap(active, std::sync::atomic::Ordering::Relaxed);
+        if was != active {
+            run_indicator(self.config.indicator.as_deref(), active);
+        }
+        let Some(conn) = self.connection.get() else {
+            return;
+        };
+        if let Ok(iface) = conn
+            .object_server()
+            .interface::<_, captures::Captures>(captures::PATH)
+            .await
+        {
+            let emitter = iface.signal_emitter();
+            let captures = iface.get().await;
+            let _ = captures.sessions_changed(emitter).await;
+            let _ = captures.active_changed(emitter).await;
+        }
+    }
+
+    /// The remembered choices changed.
+    pub async fn remembered_changed(&self) {
+        let Some(conn) = self.connection.get() else {
+            return;
+        };
+        if let Ok(iface) = conn
+            .object_server()
+            .interface::<_, captures::Captures>(captures::PATH)
+            .await
+        {
+            let _ = iface
+                .get()
+                .await
+                .remembered_changed(iface.signal_emitter())
+                .await;
+        }
+    }
+}
+
+/// Runs the indicator command (`portal.toml`'s `indicator`, words split at
+/// spaces, no shell) with `on` or `off`, without waiting for it.
+fn run_indicator(command: Option<&str>, on: bool) {
+    let Some(command) = command.filter(|c| !c.trim().is_empty()) else {
+        return;
+    };
+    let mut words = command.split_whitespace();
+    let Some(program) = words.next() else { return };
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(words)
+        .arg(if on { "on" } else { "off" })
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null());
+    match cmd.spawn() {
+        Ok(mut child) => {
+            // Reaped on the side.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => tracing::debug!("the indicator command {command:?}: {e}"),
     }
 }
 
@@ -195,6 +283,7 @@ pub async fn serve_with(
         )?
         .serve_at(OBJECT_PATH, settings)?
         .serve_at(OBJECT_PATH, access::Access::new(Arc::clone(&portal)))?
+        .serve_at(captures::PATH, captures::Captures::new(Arc::clone(&portal)))?
         .build()
         .await?;
     conn.executor()

@@ -130,6 +130,36 @@ async fn fixture_full(
     victi_toml: Option<&str>,
     ui: Option<Arc<dyn Ui>>,
 ) -> Fixture {
+    fixture_opts(
+        name,
+        Opts {
+            source,
+            victi_toml,
+            ui,
+            ..Opts::default()
+        },
+    )
+    .await
+}
+
+#[derive(Default)]
+struct Opts<'a> {
+    source: Option<&'a str>,
+    victi_toml: Option<&'a str>,
+    ui: Option<Arc<dyn Ui>>,
+    /// Where remembered choices are kept (else in memory).
+    state: Option<std::path::PathBuf>,
+    indicator: Option<String>,
+}
+
+async fn fixture_opts(name: &str, opts: Opts<'_>) -> Fixture {
+    let Opts {
+        source,
+        victi_toml,
+        ui,
+        state,
+        indicator,
+    } = opts;
     let dir = TestDir::new(name);
     let bus = Bus::start(dir.path());
     if let Some(text) = victi_toml {
@@ -144,6 +174,8 @@ async fn fixture_full(
         source: source.map(str::to_string),
         screenshot_dir: Some(shots.clone()),
         config_dir: Some(config_dir.clone()),
+        state_dir: state,
+        indicator,
         ..Config::default()
     };
     let builder = zbus::connection::Builder::address(bus.address.as_str()).unwrap();
@@ -373,25 +405,166 @@ fn configured_sources_types_multiple_and_close() {
 #[test]
 fn restore_data_brings_the_choice_back() {
     async_io::block_on(async {
-        let f = fixture("restore", Some("output:HDMI-A-1")).await;
-        let options = HashMap::from([("persist_mode", Value::from(2u32))]);
-        let (_, (code, results)) = cast(&f, 1, options).await;
-        assert_eq!(code, 0);
-        assert_eq!(get::<u32>(&results, "persist_mode"), 2);
-        let restore = results["restore_data"].try_clone().unwrap();
-        let (vendor, version, _): (String, u32, OwnedValue) =
-            restore.try_clone().unwrap().try_into().unwrap();
-        assert_eq!((vendor.as_str(), version), ("victi", 1));
-
-        // Later, with nothing configured, the restore data decides.
-        let g = fixture("restore2", None).await;
-        let options = HashMap::from([
-            ("persist_mode", Value::from(2u32)),
-            ("restore_data", Value::from(restore)),
-        ]);
-        let (_, (code, _)) = cast(&g, 1, options).await;
+        let state = TestDir::new("restore-state");
+        let opts = |source: Option<&'static str>| Opts {
+            source,
+            state: Some(state.path().to_path_buf()),
+            ..Opts::default()
+        };
+        let restore = {
+            let f = fixture_opts("restore", opts(Some("output:HDMI-A-1"))).await;
+            let options = HashMap::from([("persist_mode", Value::from(2u32))]);
+            let (_, (code, results)) = cast(&f, 1, options).await;
+            assert_eq!(code, 0);
+            assert_eq!(get::<u32>(&results, "persist_mode"), 2);
+            let restore = results["restore_data"].try_clone().unwrap();
+            let (vendor, version, _): (String, u32, OwnedValue) =
+                restore.try_clone().unwrap().try_into().unwrap();
+            assert_eq!((vendor.as_str(), version), ("victi", 2));
+            restore
+        };
+        // The portal restarts (a new one with the same state), with
+        // nothing configured: the restore data decides.
+        let with_restore = || {
+            HashMap::from([
+                ("persist_mode", Value::from(2u32)),
+                ("restore_data", Value::from(restore.try_clone().unwrap())),
+            ])
+        };
+        let g = fixture_opts("restore2", opts(None)).await;
+        let (_, (code, results)) = cast(&g, 1, with_restore()).await;
         assert_eq!(code, 0);
         assert_eq!(g.backend.record.lock().unwrap().started[0].1.id, "HDMI-A-1");
+        // The same grant again, not a new one.
+        assert_eq!(
+            results["restore_data"].try_clone().unwrap(),
+            restore.try_clone().unwrap()
+        );
+
+        // Another portal, without that state: the token restores nothing.
+        let h = fixture_opts("restore3", Opts::default()).await;
+        let (_, (code, _)) = cast(&h, 1, with_restore()).await;
+        assert_eq!(code, 0);
+        assert_eq!(h.backend.record.lock().unwrap().started[0].1.id, "DP-1");
+
+        // Forgotten from the shell: asked again (here, the first output).
+        let captures = captures_proxy(&g).await;
+        let remembered: Vec<(String, String, u64, Vec<(u32, String, String)>)> =
+            captures.get_property("Remembered").await.unwrap();
+        assert_eq!(remembered.len(), 1);
+        assert_eq!(remembered[0].1, "org.example.App");
+        assert_eq!(remembered[0].3[0].1, "HDMI-A-1");
+        let n: u32 = captures
+            .call("Forget", &("org.example.App",))
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        let (_, (code, _)) = cast(&g, 2, with_restore()).await;
+        assert_eq!(code, 0);
+        assert_eq!(g.backend.record.lock().unwrap().started[1].1.id, "DP-1");
+        // Version 1 tokens (before grants) still restore.
+        let v1 = victi_portal::restore::encode_v1(&[SourceInfo::output("HDMI-A-1")]);
+        let options = HashMap::from([
+            ("persist_mode", Value::from(2u32)),
+            ("restore_data", Value::from(v1)),
+        ]);
+        let (_, (code, _)) = cast(&h, 2, options).await;
+        assert_eq!(code, 0);
+        assert_eq!(h.backend.record.lock().unwrap().started[1].1.id, "HDMI-A-1");
+    });
+}
+
+async fn captures_proxy(f: &Fixture) -> zbus::Proxy<'static> {
+    zbus::Proxy::new(
+        &f.client,
+        BUS_NAME,
+        "/org/victi/portal",
+        "org.victi.portal.Captures1",
+    )
+    .await
+    .unwrap()
+}
+
+type SessionEntry = (zbus::zvariant::OwnedObjectPath, HashMap<String, OwnedValue>);
+
+#[test]
+fn the_shell_sees_and_stops_captures() {
+    async_io::block_on(async {
+        let marks = TestDir::new("indicator-marks");
+        let script = marks.path().join("indicator.sh");
+        let log = marks.path().join("indicator.log");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho \"$*\" >> {}\n", log.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let f = fixture_opts(
+            "captures",
+            Opts {
+                source: Some("output:HDMI-A-1,window:foot"),
+                indicator: Some(format!("{} bar capture", script.display())),
+                ..Opts::default()
+            },
+        )
+        .await;
+        let captures = captures_proxy(&f).await;
+        assert!(!captures.get_property::<bool>("Active").await.unwrap());
+        let options = HashMap::from([
+            ("types", Value::from(3u32)),
+            ("multiple", Value::from(true)),
+        ]);
+        let (s1, (code, _)) = cast(&f, 1, options).await;
+        assert_eq!(code, 0);
+        let (s2, (code, _)) = cast(&f, 2, HashMap::new()).await;
+        assert_eq!(code, 0);
+        assert!(captures.get_property::<bool>("Active").await.unwrap());
+        let sessions: Vec<SessionEntry> = captures.get_property("Sessions").await.unwrap();
+        assert_eq!(sessions.len(), 2);
+        let first = sessions.iter().find(|(p, _)| p.as_str() == s1).unwrap();
+        assert_eq!(get::<String>(&first.1, "app_id"), "org.example.App");
+        assert_eq!(get::<String>(&first.1, "kind"), "screencast");
+        let sources: Vec<(u32, String, String, u32)> = get(&first.1, "sources");
+        assert_eq!(
+            sources,
+            vec![
+                (1, "HDMI-A-1".to_string(), "HDMI-A-1".to_string(), 41),
+                (2, "limen-window-1".to_string(), "shell".to_string(), 42),
+            ]
+        );
+        // The shell stops one: its streams end and the application hears Closed.
+        let session = zbus::Proxy::new(
+            &f.client,
+            BUS_NAME,
+            path(&s1),
+            "org.freedesktop.impl.portal.Session",
+        )
+        .await
+        .unwrap();
+        let mut closed = session.receive_signal("Closed").await.unwrap();
+        let () = captures.call("Stop", &(path(&s1),)).await.unwrap();
+        common_timeout(closed.next()).await.expect("Closed");
+        common_wait(|| f.backend.record.lock().unwrap().stopped.len() == 2).await;
+        let sessions: Vec<SessionEntry> = captures.get_property("Sessions").await.unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].0.as_str(), s2);
+        assert!(
+            captures
+                .call::<_, _, ()>("Stop", &(path("/no/such"),))
+                .await
+                .is_err()
+        );
+        // And the rest.
+        let () = captures.call("StopAll", &()).await.unwrap();
+        common_wait_async(|| async { !captures.get_property::<bool>("Active").await.unwrap() })
+            .await;
+        // The indicator command heard it start once and stop once.
+        common_wait(|| std::fs::read_to_string(&log).is_ok_and(|t| t.lines().count() == 2)).await;
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "bar capture on\nbar capture off\n"
+        );
     });
 }
 
