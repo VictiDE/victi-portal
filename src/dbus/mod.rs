@@ -20,7 +20,12 @@ use std::{
 
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
-use crate::{backend::Backend, config::Config, restore::Remembered};
+use crate::{
+    backend::Backend,
+    config::Config,
+    picker::{Configured, Ui},
+    restore::Remembered,
+};
 
 pub const BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.victi";
 pub const OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -64,18 +69,39 @@ pub struct CastSession {
     pub streams: Vec<u64>,
 }
 
+/// What the portal is made of: the screen and the questions to the user.
+/// Tests put fakes here.
+pub struct Services {
+    pub backend: Arc<dyn Backend>,
+    pub ui: Arc<dyn Ui>,
+}
+
+impl Services {
+    /// `backend`, with the answers of `config` instead of dialogs.
+    pub fn configured(backend: Arc<dyn Backend>, config: &Config) -> Self {
+        let ui = Arc::new(Configured::new(
+            Arc::clone(&backend),
+            config.source.as_deref(),
+            config.access_answer().unwrap_or(false),
+        ));
+        Self { backend, ui }
+    }
+}
+
 /// Shared by every interface.
 pub struct Portal {
     pub backend: Arc<dyn Backend>,
+    pub ui: Arc<dyn Ui>,
     pub config: Config,
     pub sessions: Mutex<HashMap<OwnedObjectPath, CastSession>>,
     pub connection: OnceLock<zbus::Connection>,
 }
 
 impl Portal {
-    pub fn new(backend: Arc<dyn Backend>, config: Config) -> Arc<Self> {
+    pub fn new(services: Services, config: Config) -> Arc<Self> {
         Arc::new(Self {
-            backend,
+            backend: services.backend,
+            ui: services.ui,
             config,
             sessions: Mutex::new(HashMap::new()),
             connection: OnceLock::new(),
@@ -108,14 +134,25 @@ impl Portal {
 }
 
 /// Serves the portal on `builder`'s bus (the session bus, or a private
-/// one in tests) and owns the well-known name.
+/// one in tests) and owns the well-known name, answering without dialogs
+/// (as `config` says).
 pub async fn serve(
     builder: zbus::connection::Builder<'_>,
     backend: Arc<dyn Backend>,
     config: Config,
 ) -> zbus::Result<(zbus::Connection, Arc<Portal>)> {
+    let services = Services::configured(backend, &config);
+    serve_with(builder, services, config).await
+}
+
+/// [`serve`] with the services given.
+pub async fn serve_with(
+    builder: zbus::connection::Builder<'_>,
+    services: Services,
+    config: Config,
+) -> zbus::Result<(zbus::Connection, Arc<Portal>)> {
     let dir = config.victi_config_dir();
-    let portal = Portal::new(backend, config);
+    let portal = Portal::new(services, config);
     let (settings, changes) = match &dir {
         Some(dir) => settings::Settings::start(dir),
         None => {

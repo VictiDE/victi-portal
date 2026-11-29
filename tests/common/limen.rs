@@ -43,13 +43,28 @@ pub struct Limen {
 
 impl Limen {
     pub fn start(bin: &Path, dir: &Path, bus: &str) -> Self {
+        Self::start_sized(bin, dir, bus, SIZE)
+    }
+
+    /// With one output of `size`.
+    pub fn start_sized(bin: &Path, dir: &Path, bus: &str, size: (u32, u32)) -> Self {
+        Self::start_args(
+            bin,
+            dir,
+            bus,
+            &["--size".to_string(), format!("{}x{}", size.0, size.1)],
+        )
+    }
+
+    /// With `args` for the outputs (`--size WxH` or `--outputs ...`).
+    pub fn start_args(bin: &Path, dir: &Path, bus: &str, outputs: &[String]) -> Self {
         let socket = dir.join("run/wayland-limen");
         let debug = dir.join("run/limen-debug");
         let mut command = Command::new(bin);
         private_env(&mut command, dir, bus);
         command
-            .args(["--backend", "headless", "--size"])
-            .arg(format!("{}x{}", SIZE.0, SIZE.1))
+            .args(["--backend", "headless"])
+            .args(outputs)
             .arg("--socket")
             .arg(&socket)
             .arg("--debug-socket")
@@ -86,6 +101,58 @@ impl Limen {
         let mut line = String::new();
         BufReader::new(stream).read_line(&mut line).unwrap();
         serde_json_lite::Reply(line)
+    }
+
+    /// A key pressed and released (a Linux key code), with `mods` held.
+    pub fn key(&self, mods: &[u32], code: u32) {
+        for m in mods {
+            self.debug(&format!("key {m} press"));
+        }
+        self.debug(&format!("key {code} press"));
+        self.debug(&format!("key {code} release"));
+        for m in mods.iter().rev() {
+            self.debug(&format!("key {m} release"));
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    /// The pointer to (x, y) of the layout.
+    pub fn pointer(&self, x: f64, y: f64) {
+        self.debug(&format!("pointer {x} {y}"));
+    }
+
+    /// The left button.
+    pub fn button(&self, pressed: bool) {
+        self.debug(&format!(
+            "button 272 {}",
+            if pressed { "press" } else { "release" }
+        ));
+    }
+
+    /// The layer surfaces called `namespace` that are mapped.
+    pub fn layers(&self, namespace: &str) -> usize {
+        self.state()["layers"].as_array().map_or(0, |l| {
+            l.iter()
+                .filter(|l| {
+                    l["namespace"].as_str() == Some(namespace)
+                        && l["mapped"].as_bool() == Some(true)
+                })
+                .count()
+        })
+    }
+
+    /// Waits until `n` layers called `namespace` are mapped and the scene
+    /// settled (a scene's first frames on lavapipe take a while).
+    pub fn wait_layers(&self, namespace: &str, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !(self.layers(namespace) == n && self.settled()) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {n} {namespace} layers; limen state: {}",
+                self.state()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     pub fn settled(&self) -> bool {

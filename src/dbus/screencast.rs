@@ -22,7 +22,8 @@ use super::{
     value,
 };
 use crate::{
-    chooser::{self, Selection},
+    chooser::Selection,
+    picker::{Cancel, CastQuestion},
     restore::{self, persist},
     source::{SourceKind, cursor_modes},
 };
@@ -142,11 +143,12 @@ impl ScreenCast {
     ) -> (u32, Results) {
         tracing::info!(app_id, session = %session_handle.as_str(), "Start");
         let request = RequestGuard::new(conn, &handle).await;
-        let answer = self.start_inner(&session_handle).await;
+        let cancel = Cancel(Arc::clone(&request.cancelled));
+        let answer = self.start_inner(&session_handle, cancel).await;
         let cancelled = request.is_cancelled();
         request.finish().await;
         match answer {
-            Ok(results) if !cancelled => (SUCCESS, results),
+            Ok(Some(results)) if !cancelled => (SUCCESS, results),
             Ok(_) => {
                 self.portal.close_session(&session_handle, false).await;
                 (CANCELLED, Results::new())
@@ -175,8 +177,13 @@ impl ScreenCast {
 }
 
 impl ScreenCast {
-    async fn start_inner(&self, path: &OwnedObjectPath) -> anyhow::Result<Results> {
-        let (selection, cursor_mode, persist_mode, restore) = {
+    /// The streams, or `None` if the user cancelled.
+    async fn start_inner(
+        &self,
+        path: &OwnedObjectPath,
+        cancel: Cancel,
+    ) -> anyhow::Result<Option<Results>> {
+        let (app_id, selection, cursor_mode, persist_mode, restore) = {
             let mut sessions = self.portal.sessions.lock().unwrap();
             let session = sessions
                 .get_mut(path)
@@ -184,6 +191,7 @@ impl ScreenCast {
             anyhow::ensure!(!session.started, "the session was started already");
             session.started = true;
             (
+                session.app_id.clone(),
                 Selection {
                     types: session.types,
                     multiple: session.multiple,
@@ -197,20 +205,30 @@ impl ScreenCast {
         let restored = restore
             .as_deref()
             .and_then(|r| restore::resolve(r, &sources, selection));
-        let chosen = match restored {
+        let (chosen, cursor_mode, persist_mode) = match restored {
             Some(chosen) => {
                 tracing::info!("restored the previous choice");
-                chosen
+                (chosen, cursor_mode, persist_mode)
             }
             None => {
-                let specs = match &self.portal.config.source {
-                    Some(text) => chooser::parse_specs(text).unwrap_or_else(|e| {
-                        tracing::warn!("ignoring the configured source: {e}");
-                        Vec::new()
-                    }),
-                    None => Vec::new(),
+                let question = CastQuestion {
+                    app_id,
+                    types: selection.types,
+                    multiple: selection.multiple,
+                    cursor_mode,
+                    persist_mode,
+                    sources,
                 };
-                chooser::choose(&sources, selection, &specs)?
+                let Some(answer) = self.portal.ui.choose_sources(question, cancel).await? else {
+                    return Ok(None);
+                };
+                anyhow::ensure!(!answer.sources.is_empty(), "nothing was chosen");
+                let persist = if answer.remember {
+                    persist_mode
+                } else {
+                    persist::NONE
+                };
+                (answer.sources, answer.cursor_mode, persist)
             }
         };
 
@@ -276,7 +294,10 @@ impl ScreenCast {
         if persist_mode != persist::NONE {
             results.insert("persist_mode".into(), value(persist_mode));
             results.insert("restore_data".into(), restore::encode(&chosen));
+        } else {
+            // Not remembered: say so, or the frontend keeps the asked mode.
+            results.insert("persist_mode".into(), value(persist::NONE));
         }
-        Ok(results)
+        Ok(Some(results))
     }
 }

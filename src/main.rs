@@ -6,7 +6,55 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use victi_portal::{backend::LimenBackend, config::Config, dbus, stream::StreamSettings};
+use victi_portal::{
+    backend::LimenBackend,
+    config::Config,
+    dbus::{self, Services},
+    stream::StreamSettings,
+};
+
+/// The dialogs, unless `source` is configured (then the configured choice
+/// answers, as in kiosks and tests) or the scenes cannot be found.
+fn services(backend: Arc<LimenBackend>, config: &Config) -> Services {
+    let configured = Services::configured(backend.clone(), config);
+    if config.source.is_some() {
+        tracing::info!("a source is configured: no picker");
+        return configured;
+    }
+    #[cfg(feature = "picker")]
+    {
+        use victi_portal::picker::scene::{PickerSettings, ScenePicker, find_scenes};
+        match find_scenes() {
+            Some(scenes) => {
+                tracing::info!(scenes = %scenes.display(), "the dialogs are scenes");
+                let picker = ScenePicker::new(
+                    Arc::clone(&backend),
+                    PickerSettings {
+                        scenes,
+                        config_dir: config.victi_config_dir(),
+                        socket: None,
+                    },
+                );
+                return Services {
+                    ui: Arc::new(picker),
+                    ..configured
+                };
+            }
+            None => {
+                tracing::error!(
+                    "the portal's scenes (portal/picker.scn) are nowhere: set VICTI_SCENES; \
+                     until then nothing is shared, since the user cannot be asked"
+                );
+            }
+        }
+    }
+    Services {
+        ui: Arc::new(victi_portal::picker::Unavailable(
+            "the picker's scenes are not installed".into(),
+        )),
+        ..configured
+    }
+}
 
 fn main() -> anyhow::Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_env("VICTI_PORTAL_LOG")
@@ -49,9 +97,10 @@ fn main() -> anyhow::Result<()> {
             dmabuf: config.dmabuf(),
         },
     ));
+    let services = services(Arc::clone(&backend), &config);
     async_io::block_on(async move {
         let builder = zbus::connection::Builder::session()?;
-        let (_conn, _portal) = dbus::serve(builder, backend, config).await?;
+        let (_conn, _portal) = dbus::serve_with(builder, services, config).await?;
         tracing::info!("serving {}", dbus::BUS_NAME);
         std::future::pending::<()>().await;
         Ok(())

@@ -11,10 +11,16 @@
 //! max_framerate = 60
 //! # Offer dmabufs to PipeWire consumers (default true).
 //! dmabuf = true
+//! # Answer Access dialogs without asking: "grant" or "deny" (default: ask).
+//! access = "ask"
 //! ```
 //!
+//! With `source` set, screen casts, interactive screenshots and colour
+//! picks do not ask either (kiosks, tests): the picker is not shown.
+//!
 //! Environment: `VICTI_PORTAL_SOURCE`, `VICTI_PORTAL_SCREENSHOT_DIR`,
-//! `VICTI_PORTAL_MAX_FRAMERATE`, `VICTI_PORTAL_NO_DMABUF=1`.
+//! `VICTI_PORTAL_MAX_FRAMERATE`, `VICTI_PORTAL_NO_DMABUF=1`,
+//! `VICTI_PORTAL_ACCESS`.
 //!
 //! The file sits in the shared settings directory of `victi-config` (the
 //! same one the Settings portal reads `victi.toml` and `limen.toml` from):
@@ -32,6 +38,9 @@ pub struct Config {
     pub screenshot_dir: Option<PathBuf>,
     pub max_framerate: Option<u32>,
     pub dmabuf: Option<bool>,
+    /// `Access` without asking: `"grant"` or `"deny"` (tests, kiosks);
+    /// unset (or `"ask"`) shows the dialog.
+    pub access: Option<String>,
     /// The settings directory asked for (`--config-dir`); not a file key.
     #[serde(skip)]
     pub config_dir: Option<PathBuf>,
@@ -79,6 +88,9 @@ impl Config {
         if var("VICTI_PORTAL_NO_DMABUF").is_some_and(|v| v == "1") {
             self.dmabuf = Some(false);
         }
+        if let Some(v) = var("VICTI_PORTAL_ACCESS") {
+            self.access = Some(v);
+        }
     }
 
     pub fn max_framerate(&self) -> u32 {
@@ -87,6 +99,20 @@ impl Config {
 
     pub fn dmabuf(&self) -> bool {
         self.dmabuf.unwrap_or(true)
+    }
+
+    /// The configured `Access` answer: `Some(true)` grant, `Some(false)`
+    /// deny, `None` ask.
+    pub fn access_answer(&self) -> Option<bool> {
+        match self.access.as_deref() {
+            Some("grant") => Some(true),
+            Some("deny") => Some(false),
+            Some("ask") | None => None,
+            Some(other) => {
+                tracing::warn!("access = {other:?} is not grant, deny or ask: asking");
+                None
+            }
+        }
     }
 
     /// Where screenshots go.

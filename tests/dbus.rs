@@ -15,8 +15,9 @@ use futures_lite::StreamExt;
 use victi_portal::{
     backend::{Backend, BoxFuture, with_timeout},
     config::Config,
-    dbus::{self, BUS_NAME, OBJECT_PATH},
+    dbus::{self, BUS_NAME, OBJECT_PATH, Services},
     image::RgbaImage,
+    picker::{AccessAnswer, AccessQuestion, Cancel, CastAnswer, CastQuestion, ShotQuestion, Ui},
     source::SourceInfo,
     stream::StreamStarted,
 };
@@ -119,6 +120,16 @@ async fn fixture(name: &str, source: Option<&str>) -> Fixture {
 
 /// `victi_toml` is the content of victi.toml when the portal starts.
 async fn fixture_with(name: &str, source: Option<&str>, victi_toml: Option<&str>) -> Fixture {
+    fixture_full(name, source, victi_toml, None).await
+}
+
+/// With `ui` asking the questions (else the configured answers).
+async fn fixture_full(
+    name: &str,
+    source: Option<&str>,
+    victi_toml: Option<&str>,
+    ui: Option<Arc<dyn Ui>>,
+) -> Fixture {
     let dir = TestDir::new(name);
     let bus = Bus::start(dir.path());
     if let Some(text) = victi_toml {
@@ -136,9 +147,11 @@ async fn fixture_with(name: &str, source: Option<&str>, victi_toml: Option<&str>
         ..Config::default()
     };
     let builder = zbus::connection::Builder::address(bus.address.as_str()).unwrap();
-    let (service, _) = dbus::serve(builder, Arc::new(backend.clone()), config)
-        .await
-        .unwrap();
+    let mut services = Services::configured(Arc::new(backend.clone()), &config);
+    if let Some(ui) = ui {
+        services.ui = ui;
+    }
+    let (service, _) = dbus::serve_with(builder, services, config).await.unwrap();
     let client = zbus::connection::Builder::address(bus.address.as_str())
         .unwrap()
         .build()
@@ -270,7 +283,11 @@ fn properties() {
         let proxy = zbus::Proxy::new(&f.client, BUS_NAME, OBJECT_PATH, SCREENSHOT)
             .await
             .unwrap();
-        assert_eq!(proxy.get_property::<u32>("version").await.unwrap(), 2);
+        assert_eq!(proxy.get_property::<u32>("version").await.unwrap(), 3);
+        assert_eq!(
+            proxy.get_property::<u32>("AvailableTargets").await.unwrap(),
+            7
+        );
         let proxy = zbus::Proxy::new(&f.client, BUS_NAME, OBJECT_PATH, SETTINGS)
             .await
             .unwrap();
@@ -698,4 +715,329 @@ async fn common_timeout<F: std::future::Future>(f: F) -> F::Output {
     with_timeout(Duration::from_secs(10), async { Ok(f.await) })
         .await
         .expect("timed out waiting for a signal")
+}
+
+// ── the picker's place in the requests ───────────────────────────────
+
+/// How the fake picker answers.
+#[derive(Clone)]
+enum Answer {
+    /// These sources (by id), this cursor mode, remember or not.
+    Choose(Vec<&'static str>, u32, bool),
+    Cancel,
+    /// Waits until the request is closed.
+    UntilClosed,
+}
+
+#[derive(Default)]
+struct Asked {
+    casts: Vec<CastQuestion>,
+    shots: Vec<ShotQuestion>,
+    colours: usize,
+}
+
+struct FakeUi {
+    answer: Answer,
+    asked: Arc<Mutex<Asked>>,
+}
+
+impl Ui for FakeUi {
+    fn choose_sources(
+        &self,
+        q: CastQuestion,
+        cancel: Cancel,
+    ) -> BoxFuture<anyhow::Result<Option<CastAnswer>>> {
+        self.asked.lock().unwrap().casts.push(q.clone());
+        let answer = self.answer.clone();
+        Box::pin(async move {
+            Ok(match answer {
+                Answer::Choose(ids, cursor_mode, remember) => Some(CastAnswer {
+                    sources: ids
+                        .iter()
+                        .map(|id| q.sources.iter().find(|s| s.id == *id).unwrap().clone())
+                        .collect(),
+                    cursor_mode,
+                    remember,
+                }),
+                Answer::Cancel => None,
+                Answer::UntilClosed => {
+                    while !cancel.is_cancelled() {
+                        async_io::Timer::after(Duration::from_millis(10)).await;
+                    }
+                    None
+                }
+            })
+        })
+    }
+    fn screenshot(
+        &self,
+        q: ShotQuestion,
+        _: Cancel,
+    ) -> BoxFuture<anyhow::Result<Option<RgbaImage>>> {
+        self.asked.lock().unwrap().shots.push(q);
+        let answer = self.answer.clone();
+        Box::pin(async move {
+            Ok(match answer {
+                Answer::Choose(..) => Some(fake_image().crop(1, 0, 2, 2)),
+                _ => None,
+            })
+        })
+    }
+    fn pick_color(&self, _: String, _: Cancel) -> BoxFuture<anyhow::Result<Option<[f64; 3]>>> {
+        self.asked.lock().unwrap().colours += 1;
+        let answer = self.answer.clone();
+        Box::pin(async move {
+            Ok(match answer {
+                Answer::Choose(..) => Some([1.0, 0.5, 0.0]),
+                _ => None,
+            })
+        })
+    }
+    fn access(&self, q: AccessQuestion, _: Cancel) -> BoxFuture<anyhow::Result<AccessAnswer>> {
+        let granted = matches!(self.answer, Answer::Choose(..));
+        Box::pin(async move {
+            Ok(AccessAnswer {
+                granted,
+                toggles: q
+                    .toggles
+                    .iter()
+                    .map(|(id, _, _)| (id.clone(), "true".into()))
+                    .collect(),
+            })
+        })
+    }
+}
+
+async fn with_ui(name: &str, answer: Answer) -> (Fixture, Arc<Mutex<Asked>>) {
+    let asked = Arc::new(Mutex::new(Asked::default()));
+    let ui = Arc::new(FakeUi {
+        answer,
+        asked: Arc::clone(&asked),
+    });
+    (fixture_full(name, None, None, Some(ui)).await, asked)
+}
+
+#[test]
+fn the_picker_answers_start() {
+    async_io::block_on(async {
+        let (f, asked) = with_ui("pick", Answer::Choose(vec!["limen-window-1"], 1, false)).await;
+        let options = HashMap::from([
+            ("types", Value::from(3u32)),
+            ("cursor_mode", Value::from(2u32)),
+            ("persist_mode", Value::from(2u32)),
+        ]);
+        let (_, (code, results)) = cast(&f, 1, options).await;
+        assert_eq!(code, 0);
+        // The question carried what the application asked for.
+        {
+            let a = asked.lock().unwrap();
+            assert_eq!(a.casts.len(), 1);
+            let q = &a.casts[0];
+            assert_eq!(
+                (q.types, q.multiple, q.cursor_mode, q.persist_mode),
+                (3, false, 2, 2)
+            );
+            assert_eq!(q.app_id, "org.example.App");
+            assert_eq!(q.sources.len(), 3);
+        }
+        let streams = streams(&results);
+        assert_eq!(get::<u32>(&streams[0].1, "source_type"), 2);
+        // The pointer was turned off in the picker, and nothing remembered.
+        assert_eq!(f.backend.record.lock().unwrap().started[0].2, 1);
+        assert_eq!(get::<u32>(&results, "persist_mode"), 0);
+        assert!(!results.contains_key("restore_data"));
+
+        // Remembered: restore data, and the next time no question.
+        let (g, asked) = with_ui("pick2", Answer::Choose(vec!["HDMI-A-1"], 1, true)).await;
+        let options = || HashMap::from([("persist_mode", Value::from(2u32))]);
+        let (_, (code, results)) = cast(&g, 1, options()).await;
+        assert_eq!(code, 0);
+        assert_eq!(get::<u32>(&results, "persist_mode"), 2);
+        let restore = results["restore_data"].try_clone().unwrap();
+        let mut again = options();
+        again.insert("restore_data", Value::from(restore));
+        let (_, (code, _)) = cast(&g, 2, again).await;
+        assert_eq!(code, 0);
+        assert_eq!(
+            asked.lock().unwrap().casts.len(),
+            1,
+            "restored without asking"
+        );
+        let r = g.backend.record.lock().unwrap();
+        assert_eq!(r.started[1].1.id, "HDMI-A-1");
+    });
+}
+
+#[test]
+fn cancelling_the_picker_cancels_start() {
+    async_io::block_on(async {
+        let (f, _) = with_ui("pick-cancel", Answer::Cancel).await;
+        let (session, (code, _)) = cast(&f, 1, HashMap::new()).await;
+        assert_eq!(code, 1, "cancelled");
+        assert!(f.backend.record.lock().unwrap().started.is_empty());
+        // The session is gone.
+        let p = zbus::Proxy::new(
+            &f.client,
+            BUS_NAME,
+            path(&session),
+            "org.freedesktop.impl.portal.Session",
+        )
+        .await
+        .unwrap();
+        common_wait_async(|| async { p.call::<_, _, ()>("Close", &()).await.is_err() }).await;
+    });
+}
+
+#[test]
+fn closing_the_request_closes_the_picker() {
+    async_io::block_on(async {
+        let (f, asked) = with_ui("pick-close", Answer::UntilClosed).await;
+        let session = "/org/freedesktop/portal/desktop/session/test/close";
+        let proxy = zbus::Proxy::new(&f.client, BUS_NAME, OBJECT_PATH, SCREENCAST)
+            .await
+            .unwrap();
+        let empty = HashMap::<&str, Value<'_>>::new;
+        let _: (u32, Results) = proxy
+            .call(
+                "CreateSession",
+                &(
+                    path("/org/freedesktop/portal/desktop/request/test/cc"),
+                    path(session),
+                    "a",
+                    empty(),
+                ),
+            )
+            .await
+            .unwrap();
+        let _: (u32, Results) = proxy
+            .call(
+                "SelectSources",
+                &(
+                    path("/org/freedesktop/portal/desktop/request/test/cs"),
+                    path(session),
+                    "a",
+                    empty(),
+                ),
+            )
+            .await
+            .unwrap();
+        let handle = "/org/freedesktop/portal/desktop/request/test/ct";
+        let body = (path(handle), path(session), "a", "", empty());
+        let start = proxy.call::<_, _, (u32, Results)>("Start", &body);
+        let close = async {
+            // Once the picker is up, the application gives up.
+            common_wait(|| asked.lock().unwrap().casts.len() == 1).await;
+            let request = zbus::Proxy::new(
+                &f.client,
+                BUS_NAME,
+                path(handle),
+                "org.freedesktop.impl.portal.Request",
+            )
+            .await
+            .unwrap();
+            let () = request.call("Close", &()).await.unwrap();
+        };
+        let ((code, _), ()) =
+            futures_lite::future::zip(async { start.await.unwrap() }, close).await;
+        assert_eq!(code, 1);
+    });
+}
+
+#[test]
+fn interactive_screenshots_and_colours_ask() {
+    async_io::block_on(async {
+        let (f, asked) = with_ui("pick-shot", Answer::Choose(vec![], 0, false)).await;
+        let shot = |interactive: bool, target: Option<u32>| {
+            let mut options = HashMap::from([("interactive", Value::from(interactive))]);
+            if let Some(t) = target {
+                options.insert("target", Value::from(t));
+            }
+            options
+        };
+        let take = |name: &'static str, options: HashMap<&'static str, Value<'static>>| {
+            let f = &f;
+            async move {
+                call(
+                    f,
+                    SCREENSHOT,
+                    "Screenshot",
+                    &(
+                        path(&format!(
+                            "/org/freedesktop/portal/desktop/request/test/{name}"
+                        )),
+                        "org.example.App",
+                        "",
+                        options,
+                    ),
+                )
+                .await
+            }
+        };
+        // Interactive: the picker's picture.
+        let (code, results) = take("i", shot(true, Some(4))).await;
+        assert_eq!(code, 0);
+        let uri: String = get(&results, "uri");
+        let image = RgbaImage::load_png(&uri_path(&uri)).unwrap();
+        assert_eq!(image, fake_image().crop(1, 0, 2, 2));
+        assert_eq!(asked.lock().unwrap().shots[0].target, Some(4));
+        // Not interactive: no question, the whole output.
+        let (code, results) = take("n", shot(false, None)).await;
+        assert_eq!(code, 0);
+        let uri: String = get(&results, "uri");
+        assert_eq!(RgbaImage::load_png(&uri_path(&uri)).unwrap(), fake_image());
+        assert_eq!(asked.lock().unwrap().shots.len(), 1);
+        // A target this portal does not offer (the active window).
+        let (code, _) = take("t", shot(true, Some(8))).await;
+        assert_eq!(code, 2);
+        // A colour, through the picker.
+        let (code, results) = call(
+            &f,
+            SCREENSHOT,
+            "PickColor",
+            &(
+                path("/org/freedesktop/portal/desktop/request/test/c"),
+                "org.example.App",
+                "",
+                HashMap::<&str, Value<'_>>::new(),
+            ),
+        )
+        .await;
+        assert_eq!(code, 0);
+        assert_eq!(get::<(f64, f64, f64)>(&results, "color"), (1.0, 0.5, 0.0));
+        assert_eq!(asked.lock().unwrap().colours, 1);
+
+        // Cancelled in the picker: response 1.
+        let (g, _) = with_ui("pick-shot-cancel", Answer::Cancel).await;
+        let (code, _) = call(
+            &g,
+            SCREENSHOT,
+            "Screenshot",
+            &(
+                path("/org/freedesktop/portal/desktop/request/test/x"),
+                "org.example.App",
+                "",
+                shot(true, None),
+            ),
+        )
+        .await;
+        assert_eq!(code, 1);
+    });
+}
+
+/// The path of a `file://` URI, percent-decoded.
+fn uri_path(uri: &str) -> std::path::PathBuf {
+    let rest = uri.strip_prefix("file://").unwrap().as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        if rest[i] == b'%' {
+            let hex = std::str::from_utf8(&rest[i + 1..i + 3]).unwrap();
+            out.push(u8::from_str_radix(hex, 16).unwrap());
+            i += 3;
+        } else {
+            out.push(rest[i]);
+            i += 1;
+        }
+    }
+    std::path::PathBuf::from(String::from_utf8(out).unwrap())
 }

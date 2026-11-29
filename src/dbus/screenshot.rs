@@ -1,11 +1,12 @@
-//! `org.freedesktop.impl.portal.Screenshot`, version 2.
+//! `org.freedesktop.impl.portal.Screenshot`, version 3.
 //!
-//! `Screenshot` captures the configured output (else the first one) and
-//! writes it as PNG into the screenshot directory (`config`); the answer is
-//! its `file://` URI. There is no interactive mode yet: `interactive` is
-//! answered like a plain screenshot. `PickColor` answers the colour of the
-//! pixel under the pointer when the call arrives (there is no picking UI);
-//! if the pointer is not over an output, the request fails.
+//! `Screenshot` writes a PNG into the screenshot directory (`config`) and
+//! answers its `file://` URI. Not interactive: the configured output (else
+//! the first one). Interactive: the user chooses a screen, a window or an
+//! area (`picker`), on the screens as they were when the request came;
+//! `target` (1 screen, 2 window, 4 area) narrows the choice. `PickColor`
+//! asks the user to point at a pixel under a loupe (`picker`); with a
+//! configured `source` (no dialogs), it is the pixel under the pointer.
 
 use std::{
     collections::HashMap,
@@ -25,64 +26,67 @@ use super::{
     value,
 };
 use crate::{
-    chooser::{self, Selection, SourceSpec},
-    source::{SourceInfo, types},
+    chooser::{self, SourceSpec},
+    image::RgbaImage,
+    picker::{Cancel, Configured, ShotQuestion},
 };
 
 pub struct Screenshot {
     portal: Arc<Portal>,
 }
 
+/// `AvailableTargets`: the screen, a window, an area (not the active
+/// window: the toplevel list does not say which one is).
+pub const TARGETS: u32 = 1 | 2 | 4;
+
 impl Screenshot {
     pub fn new(portal: Arc<Portal>) -> Self {
         Self { portal }
     }
 
-    /// The output a screenshot shows.
-    async fn output(&self) -> anyhow::Result<SourceInfo> {
-        let sources = self.portal.backend.sources().await?;
-        let specs: Vec<SourceSpec> = self
-            .portal
+    fn specs(&self) -> Vec<SourceSpec> {
+        self.portal
             .config
             .source
             .as_deref()
             .and_then(|s| chooser::parse_specs(s).ok())
-            .unwrap_or_default();
-        let selection = Selection {
-            types: types::MONITOR,
-            multiple: false,
-        };
-        Ok(chooser::choose(&sources, selection, &specs)?.remove(0))
+            .unwrap_or_default()
     }
 
-    async fn screenshot_inner(&self) -> anyhow::Result<PathBuf> {
-        let output = self.output().await?;
-        let image = self.portal.backend.screenshot(output).await?;
+    /// The picture: asked of the user when `interactive`, else the
+    /// configured output (else the first). `None` if the user cancelled.
+    async fn take(
+        &self,
+        app_id: String,
+        interactive: bool,
+        target: Option<u32>,
+        cancel: Cancel,
+    ) -> anyhow::Result<Option<RgbaImage>> {
+        if interactive {
+            return self
+                .portal
+                .ui
+                .screenshot(ShotQuestion { app_id, target }, cancel)
+                .await;
+        }
+        let output = Configured::output(&*self.portal.backend, &self.specs()).await?;
+        Ok(Some(self.portal.backend.screenshot(output).await?))
+    }
+
+    async fn screenshot_inner(
+        &self,
+        app_id: String,
+        interactive: bool,
+        target: Option<u32>,
+        cancel: Cancel,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        let Some(image) = self.take(app_id, interactive, target, cancel).await? else {
+            return Ok(None);
+        };
         let dir = self.portal.config.screenshot_dir();
         let path = unique_path(&dir, &screenshot_name(now_unix()));
         image.save_png(&path)?;
-        Ok(path)
-    }
-
-    async fn pick_inner(&self) -> anyhow::Result<(f64, f64, f64)> {
-        let output = self.output().await?;
-        let (x, y) = self
-            .portal
-            .backend
-            .pointer_position(output.clone())
-            .await
-            .ok_or_else(|| anyhow::anyhow!("the pointer is not over {}", output.describe()))?;
-        let image = self.portal.backend.screenshot(output).await?;
-        anyhow::ensure!(
-            x >= 0 && y >= 0 && (x as u32) < image.width && (y as u32) < image.height,
-            "the pointer ({x}, {y}) is outside the image"
-        );
-        let [r, g, b, _] = image.pixel(x as u32, y as u32);
-        Ok((
-            f64::from(r) / 255.0,
-            f64::from(g) / 255.0,
-            f64::from(b) / 255.0,
-        ))
+        Ok(Some(path))
     }
 }
 
@@ -97,14 +101,25 @@ impl Screenshot {
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> (u32, Results) {
         let interactive: bool = option(&options, "interactive").unwrap_or(false);
-        tracing::info!(app_id, interactive, "Screenshot");
+        let target: Option<u32> = option(&options, "target");
+        tracing::info!(app_id, interactive, ?target, "Screenshot");
+        if let Some(t) = target
+            && t & TARGETS == 0
+        {
+            tracing::warn!(target = t, "a screenshot target this portal does not offer");
+            return (OTHER, Results::new());
+        }
         let request = RequestGuard::new(conn, &handle).await;
-        let result = self.screenshot_inner().await;
+        let cancel = Cancel(Arc::clone(&request.cancelled));
+        let result = self
+            .screenshot_inner(app_id, interactive, target, cancel)
+            .await;
         let cancelled = request.is_cancelled();
         request.finish().await;
         match result {
-            Ok(_) if cancelled => (CANCELLED, Results::new()),
-            Ok(path) => {
+            Ok(Some(_)) | Ok(None) if cancelled => (CANCELLED, Results::new()),
+            Ok(None) => (CANCELLED, Results::new()),
+            Ok(Some(path)) => {
                 tracing::info!(path = %path.display(), "screenshot written");
                 let mut results = Results::new();
                 results.insert("uri".into(), value(file_uri(&path)));
@@ -127,14 +142,18 @@ impl Screenshot {
     ) -> (u32, Results) {
         tracing::info!(app_id, "PickColor");
         let request = RequestGuard::new(conn, &handle).await;
-        let result = self.pick_inner().await;
+        let cancel = Cancel(Arc::clone(&request.cancelled));
+        let result = self.portal.ui.pick_color(app_id, cancel).await;
+        let cancelled = request.is_cancelled();
         request.finish().await;
         match result {
-            Ok(colour) => {
+            Ok(Some(_)) if cancelled => (CANCELLED, Results::new()),
+            Ok(Some([r, g, b])) => {
                 let mut results = Results::new();
-                results.insert("color".into(), value(colour));
+                results.insert("color".into(), value((r, g, b)));
                 (SUCCESS, results)
             }
+            Ok(None) => (CANCELLED, Results::new()),
             Err(err) => {
                 tracing::warn!("PickColor failed: {err:#}");
                 (OTHER, Results::new())
@@ -142,9 +161,14 @@ impl Screenshot {
         }
     }
 
+    #[zbus(property)]
+    async fn available_targets(&self) -> u32 {
+        TARGETS
+    }
+
     #[zbus(property, name = "version")]
     async fn version(&self) -> u32 {
-        2
+        3
     }
 }
 
