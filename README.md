@@ -29,7 +29,7 @@ The dialogs' scenes are found in `$VICTI_SCENES/portal/` (as the session launche
 - **A colour**: the pixel under a loupe of 15 × 15 magnified pixels, picked with a click or Enter.
 - **Access**: the frontend's "may this application…?" (before screenshots and wallpapers); Deny has the focus first.
 
-They follow `victi.toml` (dark, light, high contrast, accent, font, reduced motion) and the shell's design system (`victi-shell/lib`). See [docs/architecture.md](docs/architecture.md#the-dialogs).
+They follow `victi.toml` (dark, light, high contrast, accent, font, reduced motion) and the shell's design system (`victi-shell/lib`). They are dialogs on AT-SPI: a screen reader reads them, hears the keyboard focus move (Deny first in Access) and can press their buttons. See [docs/architecture.md](docs/architecture.md#the-dialogs).
 
 ## Consent
 
