@@ -237,11 +237,7 @@ impl ScreenCast {
                 .await
             {
                 Ok((id, started)) => {
-                    tracing::info!(
-                        node_id = started.node_id,
-                        "streaming {}",
-                        source.describe()
-                    );
+                    tracing::info!(node_id = started.node_id, "streaming {}", source.describe());
                     ids.push(id);
                     let mut props: HashMap<String, OwnedValue> = HashMap::new();
                     props.insert("id".into(), value(index.to_string()));

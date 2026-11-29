@@ -36,7 +36,11 @@ fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
             "--config-dir" => {
-                config_dir = Some(args.next().context("--config-dir needs a directory")?.into());
+                config_dir = Some(
+                    args.next()
+                        .context("--config-dir needs a directory")?
+                        .into(),
+                );
             }
             other => anyhow::bail!("unknown argument {other:?} (see --help)"),
         }

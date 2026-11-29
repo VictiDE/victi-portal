@@ -127,7 +127,9 @@ impl Limen {
     }
 
     pub fn wait_settled(&self) {
-        super::wait_for("limen to settle", Duration::from_secs(30), || self.settled());
+        super::wait_for("limen to settle", Duration::from_secs(30), || {
+            self.settled()
+        });
     }
 
     pub fn screenshot(&self, path: &Path) -> RgbaImage {
@@ -151,7 +153,8 @@ impl Limen {
         if !hardware() {
             command.env("VK_ICD_FILENAMES", LAVAPIPE_ICD);
         }
-        self.clients.push(Process::spawn("stub-client", &mut command));
+        self.clients
+            .push(Process::spawn("stub-client", &mut command));
         true
     }
 }
@@ -190,10 +193,10 @@ pub fn consume(
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
+        use libspa_sys as sys;
         use pw::spa;
         use spa::pod::{ChoiceValue, Object, Pod, Property, PropertyFlags, Value};
         use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle};
-        use libspa_sys as sys;
 
         pw::init();
         let mainloop = pw::main_loop::MainLoopRc::new(None).unwrap();
@@ -237,11 +240,8 @@ pub fn consume(
                     .contains(spa::param::video::VideoFlags::MODIFIER)
                     .then(|| info.modifier());
                 if let Some(format) = format {
-                    seen_p.lock().unwrap().format = Some((
-                        format,
-                        (info.size().width, info.size().height),
-                        modifier,
-                    ));
+                    seen_p.lock().unwrap().format =
+                        Some((format, (info.size().width, info.size().height), modifier));
                 }
             })
             .process(move |stream, _| {

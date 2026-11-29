@@ -178,18 +178,16 @@ fn path(p: &str) -> ObjectPath<'_> {
 }
 
 /// CreateSession, SelectSources with `options`, Start.
-async fn cast(
-    f: &Fixture,
-    n: u32,
-    options: HashMap<&str, Value<'_>>,
-) -> (String, (u32, Results)) {
+async fn cast(f: &Fixture, n: u32, options: HashMap<&str, Value<'_>>) -> (String, (u32, Results)) {
     let session = format!("/org/freedesktop/portal/desktop/session/test/s{n}");
     let (code, results) = call(
         f,
         SCREENCAST,
         "CreateSession",
         &(
-            path(&format!("/org/freedesktop/portal/desktop/request/test/c{n}")),
+            path(&format!(
+                "/org/freedesktop/portal/desktop/request/test/c{n}"
+            )),
             path(&session),
             "org.example.App",
             HashMap::<&str, Value<'_>>::new(),
@@ -206,7 +204,9 @@ async fn cast(
         SCREENCAST,
         "SelectSources",
         &(
-            path(&format!("/org/freedesktop/portal/desktop/request/test/s{n}")),
+            path(&format!(
+                "/org/freedesktop/portal/desktop/request/test/s{n}"
+            )),
             path(&session),
             "org.example.App",
             options,
@@ -221,7 +221,9 @@ async fn cast(
         SCREENCAST,
         "Start",
         &(
-            path(&format!("/org/freedesktop/portal/desktop/request/test/t{n}")),
+            path(&format!(
+                "/org/freedesktop/portal/desktop/request/test/t{n}"
+            )),
             path(&session),
             "org.example.App",
             "",
@@ -250,8 +252,20 @@ fn properties() {
         let proxy = zbus::Proxy::new(&f.client, BUS_NAME, OBJECT_PATH, SCREENCAST)
             .await
             .unwrap();
-        assert_eq!(proxy.get_property::<u32>("AvailableSourceTypes").await.unwrap(), 3);
-        assert_eq!(proxy.get_property::<u32>("AvailableCursorModes").await.unwrap(), 3);
+        assert_eq!(
+            proxy
+                .get_property::<u32>("AvailableSourceTypes")
+                .await
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            proxy
+                .get_property::<u32>("AvailableCursorModes")
+                .await
+                .unwrap(),
+            3
+        );
         assert_eq!(proxy.get_property::<u32>("version").await.unwrap(), 5);
         let proxy = zbus::Proxy::new(&f.client, BUS_NAME, OBJECT_PATH, SCREENSHOT)
             .await
@@ -394,7 +408,10 @@ fn a_stream_ending_closes_the_session() {
         let callback = f.backend.record.lock().unwrap().closed[0].take().unwrap();
         callback();
         let signal = with_timeout(Duration::from_secs(5), async {
-            closed.next().await.ok_or_else(|| anyhow::anyhow!("no signal"))
+            closed
+                .next()
+                .await
+                .ok_or_else(|| anyhow::anyhow!("no signal"))
         })
         .await
         .unwrap();
@@ -473,15 +490,23 @@ async fn common_wait_async<F: std::future::Future<Output = bool>>(mut done: impl
 }
 
 const APPEARANCE: &str = "org.freedesktop.appearance";
-const DARK_TOML: &str = "version = 1\n[appearance]\nscheme = \"dark\"\naccent = \"#ff0033\"\nhigh_contrast = true\n";
+const DARK_TOML: &str =
+    "version = 1\n[appearance]\nscheme = \"dark\"\naccent = \"#ff0033\"\nhigh_contrast = true\n";
 
 async fn read(f: &Fixture, namespace: &str, key: &str) -> zbus::Result<OwnedValue> {
-    let proxy = zbus::Proxy::new(&f.client, BUS_NAME, OBJECT_PATH, SETTINGS).await.unwrap();
+    let proxy = zbus::Proxy::new(&f.client, BUS_NAME, OBJECT_PATH, SETTINGS)
+        .await
+        .unwrap();
     proxy.call("Read", &(namespace, key)).await
 }
 
-async fn read_all(f: &Fixture, namespaces: &[&str]) -> HashMap<String, HashMap<String, OwnedValue>> {
-    let proxy = zbus::Proxy::new(&f.client, BUS_NAME, OBJECT_PATH, SETTINGS).await.unwrap();
+async fn read_all(
+    f: &Fixture,
+    namespaces: &[&str],
+) -> HashMap<String, HashMap<String, OwnedValue>> {
+    let proxy = zbus::Proxy::new(&f.client, BUS_NAME, OBJECT_PATH, SETTINGS)
+        .await
+        .unwrap();
     proxy.call("ReadAll", &(namespaces,)).await.unwrap()
 }
 
@@ -494,7 +519,11 @@ fn settings_read_all_and_read() {
         names.sort();
         assert_eq!(
             names,
-            [APPEARANCE, "org.gnome.desktop.a11y.interface", "org.gnome.desktop.interface"]
+            [
+                APPEARANCE,
+                "org.gnome.desktop.a11y.interface",
+                "org.gnome.desktop.interface"
+            ]
         );
         let appearance = &all[APPEARANCE];
         assert_eq!(get::<u32>(appearance, "color-scheme"), 1);
@@ -536,7 +565,12 @@ fn settings_default_without_files_and_with_a_bad_file() {
         let v = read(&f, APPEARANCE, "color-scheme").await.unwrap();
         assert_eq!(u32::try_from(v).unwrap(), 1);
         // A file that is not valid: the defaults, the portal still answers.
-        let f = fixture_with("settings-bad", None, Some("[appearance]\nscheme = \"purple\"\n")).await;
+        let f = fixture_with(
+            "settings-bad",
+            None,
+            Some("[appearance]\nscheme = \"purple\"\n"),
+        )
+        .await;
         let v = read(&f, APPEARANCE, "color-scheme").await.unwrap();
         assert_eq!(u32::try_from(v).unwrap(), 1);
     });
@@ -546,7 +580,9 @@ fn settings_default_without_files_and_with_a_bad_file() {
 fn settings_change_when_the_file_is_rewritten() {
     async_io::block_on(async {
         let f = fixture_with("settings-live", None, Some(DARK_TOML)).await;
-        let proxy = zbus::Proxy::new(&f.client, BUS_NAME, OBJECT_PATH, SETTINGS).await.unwrap();
+        let proxy = zbus::Proxy::new(&f.client, BUS_NAME, OBJECT_PATH, SETTINGS)
+            .await
+            .unwrap();
         let mut changed = proxy.receive_signal("SettingChanged").await.unwrap();
 
         write_atomic(
@@ -557,19 +593,32 @@ fn settings_change_when_the_file_is_rewritten() {
         let mut seen = Vec::new();
         for _ in 0..2 {
             let message = common_timeout(changed.next()).await.expect("a signal");
-            let (ns, key, value): (String, String, OwnedValue) = message.body().deserialize().unwrap();
+            let (ns, key, value): (String, String, OwnedValue) =
+                message.body().deserialize().unwrap();
             seen.push((ns, key, value));
         }
         seen.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!((seen[0].0.as_str(), seen[0].1.as_str()), (APPEARANCE, "color-scheme"));
+        assert_eq!(
+            (seen[0].0.as_str(), seen[0].1.as_str()),
+            (APPEARANCE, "color-scheme")
+        );
         assert_eq!(u32::try_from(seen[0].2.try_clone().unwrap()).unwrap(), 2);
-        assert_eq!((seen[1].0.as_str(), seen[1].1.as_str()), ("org.gnome.desktop.interface", "color-scheme"));
-        assert_eq!(String::try_from(seen[1].2.try_clone().unwrap()).unwrap(), "prefer-light");
+        assert_eq!(
+            (seen[1].0.as_str(), seen[1].1.as_str()),
+            ("org.gnome.desktop.interface", "color-scheme")
+        );
+        assert_eq!(
+            String::try_from(seen[1].2.try_clone().unwrap()).unwrap(),
+            "prefer-light"
+        );
         let v = read(&f, APPEARANCE, "color-scheme").await.unwrap();
         assert_eq!(u32::try_from(v).unwrap(), 2);
 
         // An invalid file changes nothing; the next good one is followed.
-        write_atomic(&f.config.join("victi.toml"), "[appearance]\nscheme = \"purple\"\n");
+        write_atomic(
+            &f.config.join("victi.toml"),
+            "[appearance]\nscheme = \"purple\"\n",
+        );
         async_io::Timer::after(Duration::from_millis(500)).await;
         let v = read(&f, APPEARANCE, "color-scheme").await.unwrap();
         assert_eq!(u32::try_from(v).unwrap(), 2, "the last good value stays");
@@ -598,9 +647,11 @@ fn settings_change_when_the_file_is_rewritten() {
         );
         // And nothing more.
         assert!(
-            with_timeout(Duration::from_millis(500), async { Ok(changed.next().await) })
-                .await
-                .is_err()
+            with_timeout(Duration::from_millis(500), async {
+                Ok(changed.next().await)
+            })
+            .await
+            .is_err()
         );
     });
 }
@@ -609,13 +660,19 @@ fn settings_change_when_the_file_is_rewritten() {
 fn the_cursor_comes_from_limen_toml() {
     async_io::block_on(async {
         let f = fixture("settings-cursor", None).await;
-        let proxy = zbus::Proxy::new(&f.client, BUS_NAME, OBJECT_PATH, SETTINGS).await.unwrap();
+        let proxy = zbus::Proxy::new(&f.client, BUS_NAME, OBJECT_PATH, SETTINGS)
+            .await
+            .unwrap();
         let mut changed = proxy.receive_signal("SettingChanged").await.unwrap();
-        write_atomic(&f.config.join("limen.toml"), "version = 1\n[cursor]\ntheme = \"Bibata\"\nsize = 32\n");
+        write_atomic(
+            &f.config.join("limen.toml"),
+            "version = 1\n[cursor]\ntheme = \"Bibata\"\nsize = 32\n",
+        );
         let mut keys = Vec::new();
         for _ in 0..2 {
             let message = common_timeout(changed.next()).await.expect("a signal");
-            let (ns, key, value): (String, String, OwnedValue) = message.body().deserialize().unwrap();
+            let (ns, key, value): (String, String, OwnedValue) =
+                message.body().deserialize().unwrap();
             assert_eq!(ns, "org.gnome.desktop.interface");
             keys.push((key, value));
         }
@@ -623,7 +680,10 @@ fn the_cursor_comes_from_limen_toml() {
         assert_eq!(keys[0].0, "cursor-size");
         assert_eq!(i32::try_from(keys[0].1.try_clone().unwrap()).unwrap(), 32);
         assert_eq!(keys[1].0, "cursor-theme");
-        assert_eq!(String::try_from(keys[1].1.try_clone().unwrap()).unwrap(), "Bibata");
+        assert_eq!(
+            String::try_from(keys[1].1.try_clone().unwrap()).unwrap(),
+            "Bibata"
+        );
     });
 }
 

@@ -41,7 +41,6 @@ use victi_portal::{
 };
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
-
 fn path(p: &str) -> ObjectPath<'_> {
     ObjectPath::try_from(p).unwrap()
 }
@@ -103,7 +102,6 @@ async fn start_cast(client: &zbus::Connection, n: u32, types: u32) -> Vec<(u32, 
     results["streams"].try_clone().unwrap().try_into().unwrap()
 }
 
-
 /// The constraints limen gives an output session, read with our client.
 fn constraints(capture: &CaptureClient, output: &victi_portal::source::SourceInfo) -> Constraints {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -140,7 +138,8 @@ fn screen_cast_through_pipewire_matches_limens_screenshot() {
     std::fs::create_dir_all(&out).unwrap();
 
     // A picture with detail, and a window to cast.
-    let have_clients = limen.spawn_client(&["--window", "backdrop=000000", "--pattern", "showcase"]);
+    let have_clients =
+        limen.spawn_client(&["--window", "backdrop=000000", "--pattern", "showcase"]);
     if have_clients {
         limen.wait_window("backdrop");
     }
@@ -167,7 +166,9 @@ fn screen_cast_through_pipewire_matches_limens_screenshot() {
         .iter()
         .any(|s| s.kind == SourceKind::Window && s.app_id == "backdrop");
     if have_clients && !window_listed {
-        eprintln!("WARNING: limen lists no toplevel in ext-foreign-toplevel-list; no window stream");
+        eprintln!(
+            "WARNING: limen lists no toplevel in ext-foreign-toplevel-list; no window stream"
+        );
     }
     let c = constraints(&capture, &output);
     eprintln!("output constraints: {c:?}");
@@ -176,7 +177,9 @@ fn screen_cast_through_pipewire_matches_limens_screenshot() {
     let shot = async_io::block_on(capture.screenshot(&output, false)).unwrap();
     limen.wait_settled();
     let reference = limen.screenshot(&dir.path().join("limen.png"));
-    reference.save_png(&out.join("limen-screenshot.png")).unwrap();
+    reference
+        .save_png(&out.join("limen-screenshot.png"))
+        .unwrap();
     shot.save_png(&out.join("wayland-capture.png")).unwrap();
     let (d, at) = shot.max_difference(&reference);
     eprintln!("Wayland capture vs limen screenshot: max difference {d} at {at:?}");
@@ -260,17 +263,28 @@ fn screen_cast_through_pipewire_matches_limens_screenshot() {
             count_after - count_settled,
             s.pts
         );
-        assert!(s.pts.iter().all(|p| *p > 0), "every frame has a header with pts");
+        assert!(
+            s.pts.iter().all(|p| *p > 0),
+            "every frame has a header with pts"
+        );
         assert!(s.pts.windows(2).all(|w| w[1] > w[0]), "pts go forward");
-        assert!(s.format.unwrap().2.is_none(), "shared memory has no modifier");
+        assert!(
+            s.format.unwrap().2.is_none(),
+            "shared memory has no modifier"
+        );
     }
     frame.save_png(&out.join("pipewire-frame.png")).unwrap();
-    reference.save_png(&out.join("limen-screenshot-after.png")).unwrap();
+    reference
+        .save_png(&out.join("limen-screenshot-after.png"))
+        .unwrap();
     let (d, at) = frame.max_difference(&reference);
     eprintln!("PipeWire frame vs limen screenshot: max difference {d} at {at:?}");
     assert!(d <= 1, "the PipeWire frame differs by {d} at {at:?}");
     assert!(seen.lock().unwrap().frames > changes);
-    assert_eq!(count_after, count_settled, "frames came while nothing changed");
+    assert_eq!(
+        count_after, count_settled,
+        "frames came while nothing changed"
+    );
     stop.store(true, Ordering::Relaxed);
     consumer.join().unwrap();
 
@@ -293,14 +307,25 @@ fn screen_cast_through_pipewire_matches_limens_screenshot() {
         // buffer_constraints, and the stream renegotiates to the new size.
         limen.spawn_client(&["--window", "w9=ffff00"]);
         limen.wait_window("w9");
-        common::wait_for("the window stream at its new size", Duration::from_secs(20), || {
-            let s = seen.lock().unwrap();
-            s.format.is_some_and(|f| f.1 != first.1)
-                && s.last.as_ref().is_some_and(|(b, stride)| b.len() == stride * s.format.unwrap().1.1 as usize)
-        });
+        common::wait_for(
+            "the window stream at its new size",
+            Duration::from_secs(20),
+            || {
+                let s = seen.lock().unwrap();
+                s.format.is_some_and(|f| f.1 != first.1)
+                    && s.last.as_ref().is_some_and(|(b, stride)| {
+                        b.len() == stride * s.format.unwrap().1.1 as usize
+                    })
+            },
+        );
         let resized = decode(&seen.lock().unwrap());
-        resized.save_png(&out.join("pipewire-window-resized.png")).unwrap();
-        eprintln!("window stream after a resize: {:?}", seen.lock().unwrap().format);
+        resized
+            .save_png(&out.join("pipewire-window-resized.png"))
+            .unwrap();
+        eprintln!(
+            "window stream after a resize: {:?}",
+            seen.lock().unwrap().format
+        );
         stop.store(true, Ordering::Relaxed);
         consumer.join().unwrap();
     }
@@ -318,7 +343,13 @@ fn screen_cast_through_pipewire_matches_limens_screenshot() {
         let node = streams[0].0;
         let seen = Arc::new(Mutex::new(Seen::default()));
         let stop = Arc::new(AtomicBool::new(false));
-        let consumer = consume(None, node, Some(modifiers.clone()), Arc::clone(&seen), Arc::clone(&stop));
+        let consumer = consume(
+            None,
+            node,
+            Some(modifiers.clone()),
+            Arc::clone(&seen),
+            Arc::clone(&stop),
+        );
         common::wait_for("a dmabuf frame", Duration::from_secs(20), || {
             seen.lock().unwrap().dmabuf_frames >= 1
         });

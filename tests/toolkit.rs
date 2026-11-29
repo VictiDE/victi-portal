@@ -43,13 +43,21 @@ fn zenity_rect(limen: &Limen) -> Option<[f64; 4]> {
         .iter()
         .find(|w| w["app_id"].as_str() == Some("zenity") && w["mapped"].as_bool() == Some(true))?;
     let r = window["rect"].as_array()?;
-    Some([r[0].as_f64()?, r[1].as_f64()?, r[2].as_f64()?, r[3].as_f64()?])
+    Some([
+        r[0].as_f64()?,
+        r[1].as_f64()?,
+        r[2].as_f64()?,
+        r[3].as_f64()?,
+    ])
 }
 
 /// The mean of the red, green and blue channels over `rect` (0 to 255).
 fn brightness(image: &RgbaImage, rect: [f64; 4]) -> f64 {
     let (x0, y0) = (rect[0] as u32 + 8, rect[1] as u32 + 8);
-    let (x1, y1) = (((rect[0] + rect[2]) as u32).min(image.width) - 8, ((rect[1] + rect[3]) as u32).min(image.height) - 8);
+    let (x1, y1) = (
+        ((rect[0] + rect[2]) as u32).min(image.width) - 8,
+        ((rect[1] + rect[3]) as u32).min(image.height) - 8,
+    );
     let (mut sum, mut n) = (0u64, 0u64);
     for y in y0..y1 {
         for x in x0..x1 {
@@ -69,7 +77,11 @@ fn look(limen: &Limen, name: &str, out: &Path, dir: &Path) -> f64 {
         if let Some(rect) = zenity_rect(limen) {
             break rect;
         }
-        assert!(Instant::now() < deadline, "zenity never showed a window: {}", limen.state());
+        assert!(
+            Instant::now() < deadline,
+            "zenity never showed a window: {}",
+            limen.state()
+        );
         std::thread::sleep(Duration::from_millis(100));
     };
     limen.wait_settled();
@@ -84,7 +96,13 @@ fn look(limen: &Limen, name: &str, out: &Path, dir: &Path) -> f64 {
 }
 
 /// Looks until `want` holds (a toolkit follows a signal a moment later).
-fn look_until(limen: &Limen, name: &str, out: &Path, dir: &Path, want: impl Fn(f64) -> bool) -> f64 {
+fn look_until(
+    limen: &Limen,
+    name: &str,
+    out: &Path,
+    dir: &Path,
+    want: impl Fn(f64) -> bool,
+) -> f64 {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let b = look(limen, name, out, dir);
@@ -152,7 +170,11 @@ fn zenity_comes_up_dark_with_the_portal_and_follows_the_file() {
             for (from, to) in [
                 ("victi.portal", portals.join("victi.portal")),
                 ("victi-portals.conf", portals.join("victi-portals.conf")),
-                ("victi-portals.conf", dir.path().join("config/xdg-desktop-portal/victi-portals.conf")),
+                (
+                    "victi-portals.conf",
+                    dir.path()
+                        .join("config/xdg-desktop-portal/victi-portals.conf"),
+                ),
             ] {
                 std::fs::create_dir_all(to.parent().unwrap()).unwrap();
                 std::fs::copy(data.join(from), to).unwrap();
@@ -184,10 +206,17 @@ fn zenity_comes_up_dark_with_the_portal_and_follows_the_file() {
                     .await
                     .unwrap();
                 let dbus = zbus::fdo::DBusProxy::new(&client).await.unwrap();
-                for name in [victi_portal::dbus::BUS_NAME, "org.freedesktop.portal.Desktop"] {
+                for name in [
+                    victi_portal::dbus::BUS_NAME,
+                    "org.freedesktop.portal.Desktop",
+                ] {
                     let mut ok = false;
                     for _ in 0..500 {
-                        if dbus.name_has_owner(name.try_into().unwrap()).await.unwrap_or(false) {
+                        if dbus
+                            .name_has_owner(name.try_into().unwrap())
+                            .await
+                            .unwrap_or(false)
+                        {
                             ok = true;
                             break;
                         }
@@ -199,22 +228,48 @@ fn zenity_comes_up_dark_with_the_portal_and_follows_the_file() {
 
             let mut second = zenity(dir.path(), &bus.address, &limen, "zenity-2.log");
             let dark = look_until(&limen, "settings-2-dark", &out, dir.path(), |b| b < 128.0);
-            assert!(dark < 128.0, "with the portal and a dark victi.toml zenity is dark ({dark:.0})");
+            assert!(
+                dark < 128.0,
+                "with the portal and a dark victi.toml zenity is dark ({dark:.0})"
+            );
 
             write_atomic(&config.join("victi.toml"), &victi_toml("light"));
-            let light = look_until(&limen, "settings-3-light-live", &out, dir.path(), |b| b > 128.0);
-            assert!(light > 128.0, "rewritten to light, the open window follows ({light:.0})");
+            let light = look_until(&limen, "settings-3-light-live", &out, dir.path(), |b| {
+                b > 128.0
+            });
+            assert!(
+                light > 128.0,
+                "rewritten to light, the open window follows ({light:.0})"
+            );
 
             write_atomic(&config.join("victi.toml"), &victi_toml("dark"));
-            let dark = look_until(&limen, "settings-4-dark-live", &out, dir.path(), |b| b < 128.0);
+            let dark = look_until(&limen, "settings-4-dark-live", &out, dir.path(), |b| {
+                b < 128.0
+            });
             assert!(dark < 128.0, "and back to dark ({dark:.0})");
             second.stop();
         }
     }));
     if result.is_err() {
-        for log in ["victi-portal.log", "xdp.log", "zenity-1.log", "zenity-2.log", "limen.log"] {
+        for log in [
+            "victi-portal.log",
+            "xdp.log",
+            "zenity-1.log",
+            "zenity-2.log",
+            "limen.log",
+        ] {
             let text = std::fs::read_to_string(dir.path().join(log)).unwrap_or_default();
-            eprintln!("--- {log}\n{}", text.lines().rev().take(30).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"));
+            eprintln!(
+                "--- {log}\n{}",
+                text.lines()
+                    .rev()
+                    .take(30)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
         }
     }
     drop(limen);

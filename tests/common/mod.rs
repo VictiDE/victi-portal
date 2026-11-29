@@ -211,7 +211,9 @@ impl PipeWireDaemons {
             .stderr(log("pipewire-err"));
         let pipewire = Process::spawn("pipewire", &mut command);
         let socket = run.join("pipewire-0");
-        wait_for("the PipeWire socket", Duration::from_secs(10), || socket.exists());
+        wait_for("the PipeWire socket", Duration::from_secs(10), || {
+            socket.exists()
+        });
         let mut command = Command::new("wireplumber");
         private_env(&mut command, dir, bus);
         command

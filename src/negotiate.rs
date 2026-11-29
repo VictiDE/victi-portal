@@ -106,8 +106,12 @@ pub enum Step {
 /// Allocates a test dmabuf of `format` with one of `modifiers` and returns
 /// the modifier the allocator chose, or `None` if none works.
 pub trait TestAllocate {
-    fn test_allocate(&mut self, format: PixelFormat, size: (u32, u32), modifiers: &[u64])
-    -> Option<u64>;
+    fn test_allocate(
+        &mut self,
+        format: PixelFormat,
+        size: (u32, u32),
+        modifiers: &[u64],
+    ) -> Option<u64>;
 }
 
 impl<F: FnMut(PixelFormat, (u32, u32), &[u64]) -> Option<u64>> TestAllocate for F {
@@ -267,7 +271,10 @@ impl Negotiator {
                     Some(m) => {
                         // The allocator went its own way; treat as failure
                         // of the list except that one.
-                        tracing::warn!(modifier = m, "the allocator chose a modifier not asked for");
+                        tracing::warn!(
+                            modifier = m,
+                            "the allocator chose a modifier not asked for"
+                        );
                         for c in candidates {
                             self.rejected.insert((chosen.format, c));
                         }
@@ -362,7 +369,10 @@ mod tests {
             dmabuf_device: Some(0xe280),
             dmabuf: vec![
                 (PixelFormat::Argb8888, vec![NV, MOD_LINEAR]),
-                (PixelFormat::Xrgb8888, vec![NV, NV2, MOD_LINEAR, MOD_INVALID]),
+                (
+                    PixelFormat::Xrgb8888,
+                    vec![NV, NV2, MOD_LINEAR, MOD_INVALID],
+                ),
             ],
         }
     }
@@ -543,7 +553,10 @@ mod tests {
     fn a_stale_size_renegotiates_and_new_constraints_reset_the_fixation() {
         let mut n = Negotiator::new(constraints(), true);
         let mut alloc = |_: PixelFormat, _: (u32, u32), m: &[u64]| Some(m[0]);
-        let pick = chosen(PixelFormat::Xrgb8888, Some(ChosenModifier::Choose(vec![NV])));
+        let pick = chosen(
+            PixelFormat::Xrgb8888,
+            Some(ChosenModifier::Choose(vec![NV])),
+        );
         assert_eq!(n.choose(&pick, &mut alloc), Step::Renegotiate);
         let mut bigger = constraints();
         bigger.size = (800, 600);

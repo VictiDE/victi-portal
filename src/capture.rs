@@ -565,7 +565,9 @@ fn run(
     // Globals, then their first events (output names, the toplevels).
     let started = (|| -> anyhow::Result<()> {
         queue.roundtrip(&mut state).context("the first roundtrip")?;
-        queue.roundtrip(&mut state).context("the second roundtrip")?;
+        queue
+            .roundtrip(&mut state)
+            .context("the second roundtrip")?;
         tracing::debug!(
             outputs = state.outputs.len(),
             toplevels = state.toplevels.len(),
@@ -1219,7 +1221,8 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, SessionId> for State {
             }
             Event::DmabufDevice { device } => {
                 if device.len() >= 8 {
-                    s.pending.dmabuf_device = Some(u64::from_ne_bytes(device[..8].try_into().unwrap()));
+                    s.pending.dmabuf_device =
+                        Some(u64::from_ne_bytes(device[..8].try_into().unwrap()));
                 }
             }
             Event::DmabufFormat { format, modifiers } => {
@@ -1335,7 +1338,11 @@ impl Dispatch<ZwpLinuxBufferParamsV1, (SessionId, u64)> for State {
             _ => return,
         };
         params.destroy();
-        match state.sessions.get_mut(session).and_then(|s| s.buffers.get_mut(id)) {
+        match state
+            .sessions
+            .get_mut(session)
+            .and_then(|s| s.buffers.get_mut(id))
+        {
             Some(b) => b.state = new_state,
             None => {
                 if let BufferState::Ready(b) = new_state {

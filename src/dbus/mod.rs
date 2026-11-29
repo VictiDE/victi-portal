@@ -125,13 +125,22 @@ pub async fn serve(
     };
     let conn = builder
         .name(BUS_NAME)?
-        .serve_at(OBJECT_PATH, screencast::ScreenCast::new(Arc::clone(&portal)))?
-        .serve_at(OBJECT_PATH, screenshot::Screenshot::new(Arc::clone(&portal)))?
+        .serve_at(
+            OBJECT_PATH,
+            screencast::ScreenCast::new(Arc::clone(&portal)),
+        )?
+        .serve_at(
+            OBJECT_PATH,
+            screenshot::Screenshot::new(Arc::clone(&portal)),
+        )?
         .serve_at(OBJECT_PATH, settings)?
         .build()
         .await?;
     conn.executor()
-        .spawn(settings::Settings::emit(conn.clone(), changes), "setting changes")
+        .spawn(
+            settings::Settings::emit(conn.clone(), changes),
+            "setting changes",
+        )
         .detach();
     let _ = portal.connection.set(conn.clone());
     Ok((conn, portal))

@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use victi_portal::dbus::BUS_NAME;
 
 fn read(name: &str) -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data").join(name);
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("data")
+        .join(name);
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
@@ -38,11 +40,23 @@ fn portals_conf_routes_capture_and_settings_to_victi_and_the_rest_to_gtk() {
     let conf = read("victi-portals.conf");
     assert!(conf.contains("[preferred]"));
     assert_eq!(value(&conf, "default"), "gtk");
-    assert_eq!(value(&conf, "org.freedesktop.impl.portal.ScreenCast"), "victi");
-    assert_eq!(value(&conf, "org.freedesktop.impl.portal.Screenshot"), "victi");
+    assert_eq!(
+        value(&conf, "org.freedesktop.impl.portal.ScreenCast"),
+        "victi"
+    );
+    assert_eq!(
+        value(&conf, "org.freedesktop.impl.portal.Screenshot"),
+        "victi"
+    );
     // Alone: gtk's Settings would answer with gsettings and win or merge.
-    assert_eq!(value(&conf, "org.freedesktop.impl.portal.Settings"), "victi");
-    assert_eq!(value(&conf, "org.freedesktop.impl.portal.FileChooser"), "gtk");
+    assert_eq!(
+        value(&conf, "org.freedesktop.impl.portal.Settings"),
+        "victi"
+    );
+    assert_eq!(
+        value(&conf, "org.freedesktop.impl.portal.FileChooser"),
+        "gtk"
+    );
 }
 
 #[test]

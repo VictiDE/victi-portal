@@ -46,7 +46,14 @@ type Record = (u32, String, String, String);
 pub fn encode(sources: &[SourceInfo]) -> OwnedValue {
     let records: Vec<Record> = sources
         .iter()
-        .map(|s| (s.kind.type_bit(), s.id.clone(), s.app_id.clone(), s.title.clone()))
+        .map(|s| {
+            (
+                s.kind.type_bit(),
+                s.id.clone(),
+                s.app_id.clone(),
+                s.title.clone(),
+            )
+        })
         .collect();
     let data = Value::new(records);
     let value = Value::from((VENDOR.to_string(), VERSION, data));
@@ -55,7 +62,8 @@ pub fn encode(sources: &[SourceInfo]) -> OwnedValue {
 
 /// Reads `restore_data`; `None` if it is not ours or not understood.
 pub fn decode(value: &Value<'_>) -> Option<Vec<Remembered>> {
-    let (vendor, version, data): (String, u32, OwnedValue) = value.try_clone().ok()?.try_into().ok()?;
+    let (vendor, version, data): (String, u32, OwnedValue) =
+        value.try_clone().ok()?.try_into().ok()?;
     if vendor != VENDOR || version != VERSION {
         return None;
     }
@@ -93,7 +101,11 @@ pub fn resolve(
         if !selection.allows(r.kind) {
             return None;
         }
-        let candidates = || sources.iter().filter(|s| s.kind == r.kind && !out.contains(s));
+        let candidates = || {
+            sources
+                .iter()
+                .filter(|s| s.kind == r.kind && !out.contains(s))
+        };
         let found = match r.kind {
             SourceKind::Output => candidates().find(|s| s.id == r.id),
             SourceKind::Window => candidates()
@@ -154,12 +166,9 @@ mod tests {
         )))
         .unwrap();
         assert_eq!(decode(&value), None);
-        let wrong_version = OwnedValue::try_from(Value::from((
-            VENDOR.to_string(),
-            7u32,
-            Value::new(0u32),
-        )))
-        .unwrap();
+        let wrong_version =
+            OwnedValue::try_from(Value::from((VENDOR.to_string(), 7u32, Value::new(0u32))))
+                .unwrap();
         assert_eq!(decode(&wrong_version), None);
     }
 

@@ -41,7 +41,10 @@ impl Config {
     /// The file (if it exists) in `config_dir` (else the usual one), then
     /// the environment.
     pub fn load(config_dir: Option<PathBuf>) -> anyhow::Result<Self> {
-        let dir = crate::settings::config_dir(config_dir.as_deref(), std::env::var_os("VICTI_CONFIG_DIR"));
+        let dir = crate::settings::config_dir(
+            config_dir.as_deref(),
+            std::env::var_os("VICTI_CONFIG_DIR"),
+        );
         let mut config = match dir.as_ref().map(|d| d.join("portal.toml")) {
             Some(path) if path.exists() => Self::read(&path)?,
             _ => Self::default(),
@@ -97,7 +100,9 @@ impl Config {
         if let Some(dir) = std::env::var_os("XDG_PICTURES_DIR").filter(|d| !d.is_empty()) {
             return PathBuf::from(dir).join("Screenshots");
         }
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into());
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "/tmp".into());
         home.join("Pictures").join("Screenshots")
     }
 }

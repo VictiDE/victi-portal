@@ -424,9 +424,7 @@ impl Ctx {
                         tracing::info!(stream, "the capture session stopped");
                         self.close(stream, true);
                     }
-                    SessionEvent::Constraints(constraints) => {
-                        self.constraints(stream, constraints)
-                    }
+                    SessionEvent::Constraints(constraints) => self.constraints(stream, constraints),
                 }
             }
             Command::Frame {
@@ -489,7 +487,9 @@ impl Ctx {
             let mut d = entry.data.borrow_mut();
             d.awaiting_constraints = None;
             let allocator = if self.settings.dmabuf {
-                constraints.dmabuf_device.and_then(|dev| self.allocator(dev))
+                constraints
+                    .dmabuf_device
+                    .and_then(|dev| self.allocator(dev))
             } else {
                 None
             };
@@ -512,7 +512,9 @@ impl Ctx {
         constraints: Constraints,
     ) -> anyhow::Result<()> {
         let allocator = if self.settings.dmabuf {
-            constraints.dmabuf_device.and_then(|dev| self.allocator(dev))
+            constraints
+                .dmabuf_device
+                .and_then(|dev| self.allocator(dev))
         } else {
             None
         };
@@ -726,7 +728,12 @@ impl Ctx {
             // SAFETY: PipeWire hands a valid buffer with `n_datas` datas for
             // the duration of the callback; we fill them in as the producer.
             let spa = unsafe { &mut *(*buffer).buffer };
-            tracing::debug!(stream = id, metas = spa.n_metas, datas = spa.n_datas, "add_buffer");
+            tracing::debug!(
+                stream = id,
+                metas = spa.n_metas,
+                datas = spa.n_datas,
+                "add_buffer"
+            );
             let datas = unsafe { std::slice::from_raw_parts_mut(spa.datas, spa.n_datas as usize) };
             let result: anyhow::Result<(Slot, BufferSpec)> = (|| match step {
                 Step::Shm(format) => {
@@ -869,7 +876,10 @@ impl Ctx {
                 }
                 // No new constraints came: a fresh session reports the
                 // current ones.
-                tracing::info!(stream = id, "no new constraints after a failed frame; new session");
+                tracing::info!(
+                    stream = id,
+                    "no new constraints after a failed frame; new session"
+                );
                 d.awaiting_constraints = None;
                 let (old, source, paint) = (d.session, d.source.clone(), d.paint_cursors);
                 self.capture.close_session(old);

@@ -79,7 +79,11 @@ fn write_atomic(path: &Path, text: &str) {
 async fn wait_owner(client: &zbus::Connection, name: &str) {
     let dbus = zbus::fdo::DBusProxy::new(client).await.unwrap();
     for _ in 0..500 {
-        if dbus.name_has_owner(name.try_into().unwrap()).await.unwrap_or(false) {
+        if dbus
+            .name_has_owner(name.try_into().unwrap())
+            .await
+            .unwrap_or(false)
+        {
             return;
         }
         async_io::Timer::after(Duration::from_millis(20)).await;
@@ -110,7 +114,11 @@ fn applications_read_the_colour_scheme_through_xdg_desktop_portal() {
     for (from, to) in [
         ("victi.portal", portals.join("victi.portal")),
         ("victi-portals.conf", portals.join("victi-portals.conf")),
-        ("victi-portals.conf", dir.path().join("config/xdg-desktop-portal/victi-portals.conf")),
+        (
+            "victi-portals.conf",
+            dir.path()
+                .join("config/xdg-desktop-portal/victi-portals.conf"),
+        ),
     ] {
         std::fs::create_dir_all(to.parent().unwrap()).unwrap();
         std::fs::copy(data.join(from), to).unwrap();
@@ -132,7 +140,10 @@ fn applications_read_the_colour_scheme_through_xdg_desktop_portal() {
             let (_service, _) = dbus::serve(
                 builder,
                 Arc::new(NoScreen),
-                Config { config_dir: Some(config.clone()), ..Config::default() },
+                Config {
+                    config_dir: Some(config.clone()),
+                    ..Config::default()
+                },
             )
             .await
             .unwrap();
@@ -142,23 +153,36 @@ fn applications_read_the_colour_scheme_through_xdg_desktop_portal() {
                 .await
                 .unwrap();
             wait_owner(&client, DESKTOP).await;
-            let proxy = zbus::Proxy::new(&client, DESKTOP, DESKTOP_PATH, SETTINGS).await.unwrap();
+            let proxy = zbus::Proxy::new(&client, DESKTOP, DESKTOP_PATH, SETTINGS)
+                .await
+                .unwrap();
 
             // The call GTK and Qt make, and the one the issue is about.
             let scheme = read_one(&proxy, APPEARANCE, "color-scheme").await;
-            assert_eq!(u32::try_from(scheme).unwrap(), 1, "a dark config reads as dark");
+            assert_eq!(
+                u32::try_from(scheme).unwrap(),
+                1,
+                "a dark config reads as dark"
+            );
             let accent = read_one(&proxy, APPEARANCE, "accent-color").await;
             let (r, g, b): (f64, f64, f64) = accent.try_into().unwrap();
             assert_eq!(
                 (r, g, b),
-                (f64::from(0x5b) / 255.0, f64::from(0x8d) / 255.0, f64::from(0xef) / 255.0)
+                (
+                    f64::from(0x5b) / 255.0,
+                    f64::from(0x8d) / 255.0,
+                    f64::from(0xef) / 255.0
+                )
             );
             let gnome = read_one(&proxy, "org.gnome.desktop.interface", "color-scheme").await;
             assert_eq!(String::try_from(gnome).unwrap(), "prefer-dark");
             let all: HashMap<String, HashMap<String, OwnedValue>> =
                 proxy.call("ReadAll", &(vec![APPEARANCE],)).await.unwrap();
             assert_eq!(
-                all[APPEARANCE].keys().cloned().collect::<std::collections::BTreeSet<_>>(),
+                all[APPEARANCE]
+                    .keys()
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>(),
                 ["accent-color", "color-scheme", "contrast", "reduced-motion"]
                     .map(String::from)
                     .into()
@@ -173,7 +197,10 @@ fn applications_read_the_colour_scheme_through_xdg_desktop_portal() {
             let mut seen = HashMap::new();
             while !seen.contains_key(&(APPEARANCE.to_string(), "color-scheme".to_string())) {
                 let message = with_timeout(Duration::from_secs(10), async {
-                    changed.next().await.ok_or_else(|| anyhow::anyhow!("signal stream ended"))
+                    changed
+                        .next()
+                        .await
+                        .ok_or_else(|| anyhow::anyhow!("signal stream ended"))
                 })
                 .await
                 .expect("SettingChanged through the frontend");

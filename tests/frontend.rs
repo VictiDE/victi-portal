@@ -96,8 +96,18 @@ fn path(p: &str) -> ObjectPath<'_> {
 }
 
 /// GStreamer reads one frame through `fd` into a PNG.
-fn gstreamer_frame(fd: &OwnedFd, node: u32, dir: &Path, bus: &str, out: &Path) -> Option<RgbaImage> {
-    if Command::new("gst-launch-1.0").arg("--version").output().is_err() {
+fn gstreamer_frame(
+    fd: &OwnedFd,
+    node: u32,
+    dir: &Path,
+    bus: &str,
+    out: &Path,
+) -> Option<RgbaImage> {
+    if Command::new("gst-launch-1.0")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         eprintln!("no gst-launch-1.0: GStreamer was not tried");
         return None;
     }
@@ -107,7 +117,15 @@ fn gstreamer_frame(fd: &OwnedFd, node: u32, dir: &Path, bus: &str, out: &Path) -
     command
         .args(["-q", "pipewiresrc", "fd=3"])
         .arg(format!("path={node}"))
-        .args(["num-buffers=1", "!", "videoconvert", "!", "pngenc", "!", "filesink"])
+        .args([
+            "num-buffers=1",
+            "!",
+            "videoconvert",
+            "!",
+            "pngenc",
+            "!",
+            "filesink",
+        ])
         .arg(format!("location={}", out.display()))
         .stdin(Stdio::null())
         .stdout(std::fs::File::create(dir.join("gst.out")).unwrap())
@@ -123,9 +141,11 @@ fn gstreamer_frame(fd: &OwnedFd, node: u32, dir: &Path, bus: &str, out: &Path) -
         });
     }
     let mut gst = Process::spawn("gst-launch-1.0", &mut command);
-    common::wait_for("GStreamer to write a frame", Duration::from_secs(60), || {
-        !gst.running()
-    });
+    common::wait_for(
+        "GStreamer to write a frame",
+        Duration::from_secs(60),
+        || !gst.running(),
+    );
     let log = std::fs::read_to_string(dir.join("gst.log")).unwrap_or_default();
     assert!(out.exists(), "GStreamer wrote no frame: {log}");
     Some(RgbaImage::load_png(out).unwrap())
@@ -257,11 +277,8 @@ fn applications_cast_through_xdg_desktop_portal() {
             )
             .await;
             assert_eq!(code, 0, "Start");
-            let streams: Vec<(u32, Results)> = results["streams"]
-                .try_clone()
-                .unwrap()
-                .try_into()
-                .unwrap();
+            let streams: Vec<(u32, Results)> =
+                results["streams"].try_clone().unwrap().try_into().unwrap();
             let node = streams[0].0;
             eprintln!("frontend Start: node {node}");
 
@@ -281,9 +298,11 @@ fn applications_cast_through_xdg_desktop_portal() {
             let seen = Arc::new(Mutex::new(Seen::default()));
             let stop = Arc::new(AtomicBool::new(false));
             let consumer = consume(Some(fd), node, None, Arc::clone(&seen), Arc::clone(&stop));
-            common::wait_for("a frame through the frontend", Duration::from_secs(20), || {
-                seen.lock().unwrap().frames >= 1
-            });
+            common::wait_for(
+                "a frame through the frontend",
+                Duration::from_secs(20),
+                || seen.lock().unwrap().frames >= 1,
+            );
             stop.store(true, Ordering::Relaxed);
             consumer.join().unwrap();
             let frame = decode(&seen.lock().unwrap());
@@ -309,10 +328,14 @@ fn applications_cast_through_xdg_desktop_portal() {
             }
 
             // Ending the session through the frontend.
-            let session_proxy =
-                zbus::Proxy::new(&client, DESKTOP, path(&session), "org.freedesktop.portal.Session")
-                    .await
-                    .unwrap();
+            let session_proxy = zbus::Proxy::new(
+                &client,
+                DESKTOP,
+                path(&session),
+                "org.freedesktop.portal.Session",
+            )
+            .await
+            .unwrap();
             let () = session_proxy.call("Close", &()).await.unwrap();
 
             // Screenshot is not tried here: the frontend serves it only
@@ -325,7 +348,17 @@ fn applications_cast_through_xdg_desktop_portal() {
     if result.is_err() {
         for log in ["victi-portal.log", "xdp.log", "gst.log"] {
             let text = std::fs::read_to_string(dir.path().join(log)).unwrap_or_default();
-            eprintln!("--- {log}\n{}", text.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"));
+            eprintln!(
+                "--- {log}\n{}",
+                text.lines()
+                    .rev()
+                    .take(40)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
         }
     }
     drop(frontend);

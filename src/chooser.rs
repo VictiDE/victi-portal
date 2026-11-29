@@ -170,7 +170,10 @@ mod tests {
     #[test]
     fn a_spec_picks_its_source() {
         let specs = parse_specs("output:HDMI-A-1").unwrap();
-        assert_eq!(choose(&sources(), ONE_MONITOR, &specs).unwrap()[0].id, "HDMI-A-1");
+        assert_eq!(
+            choose(&sources(), ONE_MONITOR, &specs).unwrap()[0].id,
+            "HDMI-A-1"
+        );
         let windows = Selection {
             types: types::WINDOW,
             multiple: false,
@@ -184,7 +187,10 @@ mod tests {
         // A window spec while only monitors are allowed falls back to the
         // first monitor.
         let specs = parse_specs("window:foot").unwrap();
-        assert_eq!(choose(&sources(), ONE_MONITOR, &specs).unwrap()[0].id, "DP-1");
+        assert_eq!(
+            choose(&sources(), ONE_MONITOR, &specs).unwrap()[0].id,
+            "DP-1"
+        );
         // Windows only, no spec: the first window.
         let windows = Selection {
             types: types::WINDOW,
@@ -222,6 +228,9 @@ mod tests {
     #[test]
     fn a_spec_for_a_missing_source_falls_back() {
         let specs = parse_specs("output:VGA-1").unwrap();
-        assert_eq!(choose(&sources(), ONE_MONITOR, &specs).unwrap()[0].id, "DP-1");
+        assert_eq!(
+            choose(&sources(), ONE_MONITOR, &specs).unwrap()[0].id,
+            "DP-1"
+        );
     }
 }

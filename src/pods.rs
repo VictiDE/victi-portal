@@ -171,8 +171,8 @@ fn modifier_of(property: &Property) -> Option<ChosenModifier> {
 
 /// Reads the `Format` the consumer picked.
 pub fn parse_format(pod: &Pod) -> Result<ChosenFormat, FormatError> {
-    let (_, value) =
-        PodDeserializer::deserialize_any_from(pod.as_bytes()).map_err(|_| FormatError::NotAnObject)?;
+    let (_, value) = PodDeserializer::deserialize_any_from(pod.as_bytes())
+        .map_err(|_| FormatError::NotAnObject)?;
     let Value::Object(object) = value else {
         return Err(FormatError::NotAnObject);
     };
@@ -286,7 +286,10 @@ pub fn metas() -> Vec<Vec<u8>> {
         type_: spa_sys::SPA_TYPE_OBJECT_ParamMeta,
         id: spa_sys::SPA_PARAM_Meta,
         properties: vec![
-            prop(spa_sys::SPA_PARAM_META_type, Value::Id(Id(spa_sys::SPA_META_Header))),
+            prop(
+                spa_sys::SPA_PARAM_META_type,
+                Value::Id(Id(spa_sys::SPA_META_Header)),
+            ),
             prop(
                 spa_sys::SPA_PARAM_META_size,
                 Value::Int(std::mem::size_of::<spa_sys::spa_meta_header>() as i32),
@@ -399,7 +402,10 @@ mod tests {
             .iter()
             .find(|p| p.key == spa_sys::SPA_FORMAT_VIDEO_framerate)
             .unwrap();
-        assert!(matches!(rate.value, Value::Fraction(Fraction { num: 0, denom: 1 })));
+        assert!(matches!(
+            rate.value,
+            Value::Fraction(Fraction { num: 0, denom: 1 })
+        ));
     }
 
     #[test]

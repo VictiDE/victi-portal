@@ -39,7 +39,13 @@ impl Settings {
     pub fn start(dir: &std::path::Path) -> (Self, UnboundedReceiver<Change>) {
         let (tx, rx) = futures_channel::mpsc::unbounded();
         let (store, watchers) = settings::start(dir, tx);
-        (Self { store, _watchers: Mutex::new(watchers) }, rx)
+        (
+            Self {
+                store,
+                _watchers: Mutex::new(watchers),
+            },
+            rx,
+        )
     }
 
     /// Sends `SettingChanged` for every change that arrives, until the
@@ -56,9 +62,13 @@ impl Settings {
                 continue;
             };
             let value = change.value.to_value();
-            if let Err(e) =
-                Settings::setting_changed(&emitter, change.namespace, change.key, Value::from(value))
-                    .await
+            if let Err(e) = Settings::setting_changed(
+                &emitter,
+                change.namespace,
+                change.key,
+                Value::from(value),
+            )
+            .await
             {
                 tracing::warn!("SettingChanged: {e}");
             }
@@ -68,11 +78,17 @@ impl Settings {
 
 #[interface(name = "org.freedesktop.impl.portal.Settings")]
 impl Settings {
-    async fn read_all(&self, namespaces: Vec<String>) -> HashMap<String, HashMap<String, OwnedValue>> {
+    async fn read_all(
+        &self,
+        namespaces: Vec<String>,
+    ) -> HashMap<String, HashMap<String, OwnedValue>> {
         settings::read_all(&self.store.table(), &namespaces)
             .into_iter()
             .map(|(ns, keys)| {
-                (ns, keys.into_iter().map(|(k, v)| (k, v.to_value())).collect())
+                (
+                    ns,
+                    keys.into_iter().map(|(k, v)| (k, v.to_value())).collect(),
+                )
             })
             .collect()
     }
