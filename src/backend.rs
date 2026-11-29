@@ -1,15 +1,21 @@
 //! What the D-Bus interfaces need from the screen, behind a trait so that
 //! the D-Bus side is tested with a fake.
 
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
+use anyhow::Context;
 use futures_channel::oneshot;
 
 use crate::{
     capture::CaptureClient,
     image::RgbaImage,
     source::{SourceInfo, cursor_modes, types},
-    stream::{PipeWire, StreamRequest, StreamStarted},
+    stream::{PipeWire, StreamRequest, StreamSettings, StreamStarted},
 };
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -36,9 +42,75 @@ pub trait Backend: Send + Sync + 'static {
 }
 
 /// limen through Wayland, PipeWire for the streams.
+///
+/// Neither connection is made at start: the Wayland one on the first
+/// question about the screen, PipeWire on the first screen cast, so that
+/// `Settings` (and, without PipeWire, `Screenshot`) work whatever else is
+/// missing. A connection that died (limen or PipeWire restarted) is made
+/// again on the next use; the streams it carried have ended by then, and
+/// their sessions were closed.
 pub struct LimenBackend {
-    pub capture: CaptureClient,
-    pub pipewire: PipeWire,
+    /// The Wayland socket; `None` is `$WAYLAND_DISPLAY`.
+    socket: Option<std::path::PathBuf>,
+    settings: StreamSettings,
+    capture: Mutex<Option<CaptureClient>>,
+    pipewire: Mutex<Option<PipeWire>>,
+}
+
+impl LimenBackend {
+    pub fn new(socket: Option<std::path::PathBuf>, settings: StreamSettings) -> Self {
+        Self {
+            socket,
+            settings,
+            capture: Mutex::new(None),
+            pipewire: Mutex::new(None),
+        }
+    }
+
+    /// With a connection made already (tests).
+    pub fn with_capture(capture: CaptureClient, settings: StreamSettings) -> Self {
+        Self {
+            socket: None,
+            settings,
+            capture: Mutex::new(Some(capture)),
+            pipewire: Mutex::new(None),
+        }
+    }
+
+    /// The connection to limen, made (again) if there is none that works.
+    pub fn capture(&self) -> anyhow::Result<CaptureClient> {
+        let mut slot = self.capture.lock().unwrap();
+        if let Some(client) = slot.as_ref()
+            && client.is_alive()
+        {
+            return Ok(client.clone());
+        }
+        if slot.take().is_some() {
+            tracing::warn!("the connection to the compositor was lost; connecting again");
+        }
+        let client = CaptureClient::connect(self.socket.as_deref())
+            .context("the compositor is not available")?;
+        *slot = Some(client.clone());
+        Ok(client)
+    }
+
+    /// The PipeWire daemon, connected (again) if there is no connection
+    /// that works.
+    pub fn pipewire(&self) -> anyhow::Result<PipeWire> {
+        let mut slot = self.pipewire.lock().unwrap();
+        if let Some(pw) = slot.as_ref()
+            && pw.is_alive()
+        {
+            return Ok(pw.clone());
+        }
+        if slot.take().is_some() {
+            tracing::warn!("PipeWire went away; connecting again");
+        }
+        let pw = PipeWire::start(self.settings).context("PipeWire is not available")?;
+        tracing::info!("connected to PipeWire");
+        *slot = Some(pw.clone());
+        Ok(pw)
+    }
 }
 
 impl Backend for LimenBackend {
@@ -52,8 +124,8 @@ impl Backend for LimenBackend {
     }
 
     fn sources(&self) -> BoxFuture<anyhow::Result<Vec<SourceInfo>>> {
-        let capture = self.capture.clone();
-        Box::pin(async move { capture.sources().await })
+        let capture = self.capture();
+        Box::pin(async move { capture?.sources().await })
     }
 
     fn start_stream(
@@ -62,14 +134,19 @@ impl Backend for LimenBackend {
         cursor_mode: u32,
         closed: Box<dyn FnOnce() + Send>,
     ) -> BoxFuture<anyhow::Result<(u64, StreamStarted)>> {
+        let connections = self.capture().and_then(|c| Ok((c, self.pipewire()?)));
+        let (capture, pipewire) = match connections {
+            Ok(both) => both,
+            Err(err) => return Box::pin(async move { Err(err) }),
+        };
         let (tx, rx) = oneshot::channel();
-        let id = self.pipewire.start_stream(StreamRequest {
+        let id = pipewire.start_stream(StreamRequest {
+            capture,
             source,
             paint_cursors: cursor_mode == cursor_modes::EMBEDDED,
             started: tx,
             closed,
         });
-        let pipewire = self.pipewire.clone();
         Box::pin(async move {
             let started = with_timeout(Duration::from_secs(10), async {
                 rx.await
@@ -88,20 +165,25 @@ impl Backend for LimenBackend {
     }
 
     fn stop_stream(&self, id: u64) {
-        self.pipewire.stop_stream(id);
+        // A stream of a PipeWire connection that died has ended with it.
+        if let Some(pw) = self.pipewire.lock().unwrap().as_ref() {
+            pw.stop_stream(id);
+        }
     }
 
     fn screenshot(&self, source: SourceInfo) -> BoxFuture<anyhow::Result<RgbaImage>> {
-        let capture = self.capture.clone();
+        let capture = self.capture();
         Box::pin(async move {
+            let capture = capture?;
             with_timeout(Duration::from_secs(10), capture.screenshot(&source, false)).await
         })
     }
 
     fn pointer_position(&self, source: SourceInfo) -> BoxFuture<Option<(i32, i32)>> {
-        let capture = self.capture.clone();
+        let capture = self.capture();
         Box::pin(async move {
             capture
+                .ok()?
                 .pointer_position(&source, Duration::from_millis(500))
                 .await
         })

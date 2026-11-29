@@ -73,6 +73,8 @@ pub struct StreamSettings {
 
 /// Asks for a stream of `source`.
 pub struct StreamRequest {
+    /// The compositor connection the stream captures through.
+    pub capture: CaptureClient,
     pub source: SourceInfo,
     pub paint_cursors: bool,
     /// Answered once the stream has a node id (or failed).
@@ -118,7 +120,9 @@ impl Drop for ThreadGuard {
 #[derive(Clone)]
 pub struct PipeWire {
     tx: pw::channel::Sender<Command>,
-    next: Arc<std::sync::atomic::AtomicU64>,
+    /// False once the daemon is gone (it stopped or restarted): every
+    /// stream has ended then, and a new `PipeWire` must be started.
+    alive: Arc<std::sync::atomic::AtomicBool>,
     _guard: Arc<ThreadGuard>,
 }
 
@@ -131,20 +135,22 @@ impl std::fmt::Debug for PipeWire {
 impl PipeWire {
     /// Connects to the PipeWire daemon (`PIPEWIRE_REMOTE`, else the
     /// default socket in `PIPEWIRE_RUNTIME_DIR` or `XDG_RUNTIME_DIR`).
-    pub fn start(capture: CaptureClient, settings: StreamSettings) -> anyhow::Result<Self> {
+    pub fn start(settings: StreamSettings) -> anyhow::Result<Self> {
         let (tx, rx) = pw::channel::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread_tx = tx.clone();
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let thread_alive = Arc::clone(&alive);
         let thread = std::thread::Builder::new()
             .name("pipewire".into())
-            .spawn(move || run(rx, thread_tx, capture, settings, ready_tx))?;
+            .spawn(move || run(rx, thread_tx, settings, ready_tx, thread_alive))?;
         ready_rx
             .recv()
             .context("the PipeWire thread died while starting")?
             .map_err(|e| anyhow::anyhow!("connecting to PipeWire: {e}"))?;
         Ok(Self {
             tx: tx.clone(),
-            next: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            alive,
             _guard: Arc::new(ThreadGuard {
                 tx,
                 thread: Mutex::new(Some(thread)),
@@ -152,9 +158,17 @@ impl PipeWire {
         })
     }
 
+    /// Whether the daemon is still there.
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Starts a stream; returns its id for [`Self::stop_stream`].
     pub fn start_stream(&self, request: StreamRequest) -> u64 {
-        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Unique in the process, so that an id of a connection that died is
+        // never one of the next connection's streams.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = self.tx.send(Command::Start(id, request));
         id
     }
@@ -270,6 +284,7 @@ impl Slot {
 }
 
 struct StreamData {
+    capture: CaptureClient,
     session: SessionId,
     paint_cursors: bool,
     /// A format was agreed on before (the next one needs a new session).
@@ -302,7 +317,6 @@ struct Entry {
 
 struct Ctx {
     core: CoreRc,
-    capture: CaptureClient,
     tx: pw::channel::Sender<Command>,
     ticker: Ticker,
     settings: StreamSettings,
@@ -313,9 +327,9 @@ struct Ctx {
 fn run(
     rx: pw::channel::Receiver<Command>,
     tx: pw::channel::Sender<Command>,
-    capture: CaptureClient,
     settings: StreamSettings,
     ready: mpsc::Sender<Result<(), String>>,
+    alive: Arc<std::sync::atomic::AtomicBool>,
 ) {
     pw::init();
     let started = (|| -> Result<(MainLoopRc, ContextRc, CoreRc), pw::Error> {
@@ -327,6 +341,7 @@ fn run(
     let (mainloop, _context, core) = match started {
         Ok(parts) => parts,
         Err(err) => {
+            alive.store(false, std::sync::atomic::Ordering::Relaxed);
             let _ = ready.send(Err(err.to_string()));
             return;
         }
@@ -346,7 +361,6 @@ fn run(
         .register();
     let ctx = Rc::new(Ctx {
         core,
-        capture,
         tx: tx.clone(),
         ticker: Ticker::new(tx),
         settings,
@@ -366,6 +380,9 @@ fn run(
         handler.handle(command);
     });
     mainloop.run();
+    // Asked to quit, or the daemon went away: either way every stream ends,
+    // and the sessions hear of it.
+    alive.store(false, std::sync::atomic::Ordering::Relaxed);
     let ids: Vec<u64> = ctx.streams.borrow().keys().copied().collect();
     for id in ids {
         ctx.close(id, true);
@@ -381,9 +398,16 @@ impl Ctx {
         match command {
             Command::Quit => {}
             Command::Start(id, request) => {
-                let session = self.open_session(id, &request.source, request.paint_cursors);
+                let session = Self::open_session(
+                    &self.tx,
+                    &request.capture,
+                    id,
+                    &request.source,
+                    request.paint_cursors,
+                );
                 let entry = Entry {
                     data: RefCell::new(StreamData {
+                        capture: request.capture,
                         session,
                         paint_cursors: request.paint_cursors,
                         negotiated: false,
@@ -443,16 +467,21 @@ impl Ctx {
     }
 
     /// Opens a capture session whose events come back as commands.
-    fn open_session(&self, stream: u64, source: &SourceInfo, paint_cursors: bool) -> SessionId {
-        let tx = self.tx.clone();
-        self.capture
-            .open_session_tagged(source, paint_cursors, move |session, event| {
-                let _ = tx.send(Command::Session {
-                    stream,
-                    session,
-                    event,
-                });
-            })
+    fn open_session(
+        tx: &pw::channel::Sender<Command>,
+        capture: &CaptureClient,
+        stream: u64,
+        source: &SourceInfo,
+        paint_cursors: bool,
+    ) -> SessionId {
+        let tx = tx.clone();
+        capture.open_session_tagged(source, paint_cursors, move |session, event| {
+            let _ = tx.send(Command::Session {
+                stream,
+                session,
+                event,
+            });
+        })
     }
 
     fn allocator(&self, dev: u64) -> Option<Rc<DmabufAllocator>> {
@@ -696,8 +725,8 @@ impl Ctx {
                 let old = d.session;
                 let source = d.source.clone();
                 let paint = d.paint_cursors;
-                self.capture.close_session(old);
-                d.session = self.open_session(id, &source, paint);
+                d.capture.close_session(old);
+                d.session = Self::open_session(&self.tx, &d.capture, id, &source, paint);
                 d.in_flight = None;
                 tracing::info!(stream = id, "renegotiated: new capture session");
             }
@@ -825,7 +854,7 @@ impl Ctx {
                 Ok((slot, spec)) => {
                     // SAFETY: as above.
                     unsafe { (*buffer).user_data = slot_id as usize as *mut _ };
-                    self.capture.add_buffer(d.session, slot_id, spec);
+                    d.capture.add_buffer(d.session, slot_id, spec);
                     d.slots.insert(slot_id, slot);
                 }
                 Err(err) => {
@@ -854,7 +883,7 @@ impl Ctx {
         let slot_id = unsafe { (*buffer).user_data } as usize as u64;
         let mut d = entry.data.borrow_mut();
         if slot_id != 0 {
-            self.capture.remove_buffer(d.session, slot_id);
+            d.capture.remove_buffer(d.session, slot_id);
             d.slots.remove(&slot_id);
         }
         if d.in_flight.is_some_and(|(s, _)| s == slot_id) {
@@ -882,12 +911,12 @@ impl Ctx {
                 );
                 d.awaiting_constraints = None;
                 let (old, source, paint) = (d.session, d.source.clone(), d.paint_cursors);
-                self.capture.close_session(old);
-                d.session = self.open_session(id, &source, paint);
+                d.capture.close_session(old);
+                d.session = Self::open_session(&self.tx, &d.capture, id, &source, paint);
                 // The buffers stay; the new session needs them too.
                 for (slot_id, slot) in &d.slots {
                     match slot.spec() {
-                        Ok(spec) => self.capture.add_buffer(d.session, *slot_id, spec),
+                        Ok(spec) => d.capture.add_buffer(d.session, *slot_id, spec),
                         Err(err) => tracing::warn!("cannot register a buffer again: {err}"),
                     }
                 }
@@ -903,8 +932,9 @@ impl Ctx {
                     return;
                 }
             }
-            d.session
+            (d.session, d.capture.clone())
         };
+        let (session, capture) = session;
         let Some(stream) = entry.stream.borrow().clone() else {
             return;
         };
@@ -925,7 +955,7 @@ impl Ctx {
         }
         entry.data.borrow_mut().in_flight = Some((slot_id, raw));
         let tx = self.tx.clone();
-        self.capture.capture(session, slot_id, move |result| {
+        capture.capture(session, slot_id, move |result| {
             let _ = tx.send(Command::Frame {
                 stream: id,
                 session,
@@ -1028,11 +1058,16 @@ impl Ctx {
         let Some(entry) = self.streams.borrow_mut().remove(&id) else {
             return;
         };
-        let (session, started, closed) = {
+        let (session, capture, started, closed) = {
             let mut d = entry.data.borrow_mut();
-            (d.session, d.started.take(), d.closed.take())
+            (
+                d.session,
+                d.capture.clone(),
+                d.started.take(),
+                d.closed.take(),
+            )
         };
-        self.capture.close_session(session);
+        capture.close_session(session);
         if let Some(stream) = entry.stream.borrow_mut().take() {
             let _ = stream.disconnect();
         }

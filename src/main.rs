@@ -6,13 +6,7 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use victi_portal::{
-    backend::LimenBackend,
-    capture::CaptureClient,
-    config::Config,
-    dbus,
-    stream::{PipeWire, StreamSettings},
-};
+use victi_portal::{backend::LimenBackend, config::Config, dbus, stream::StreamSettings};
 
 fn main() -> anyhow::Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_env("VICTI_PORTAL_LOG")
@@ -46,15 +40,15 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let config = Config::load(config_dir)?;
-    let capture = CaptureClient::connect(None).context("connecting to limen")?;
-    let pipewire = PipeWire::start(
-        capture.clone(),
+    // Nothing is connected yet: limen on the first question about the
+    // screen, PipeWire on the first screen cast. Settings answers either way.
+    let backend = Arc::new(LimenBackend::new(
+        None,
         StreamSettings {
             max_fps: config.max_framerate(),
             dmabuf: config.dmabuf(),
         },
-    )?;
-    let backend = Arc::new(LimenBackend { capture, pipewire });
+    ));
     async_io::block_on(async move {
         let builder = zbus::connection::Builder::session()?;
         let (_conn, _portal) = dbus::serve(builder, backend, config).await?;

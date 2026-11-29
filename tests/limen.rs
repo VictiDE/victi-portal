@@ -37,7 +37,7 @@ use victi_portal::{
     format::PixelFormat,
     negotiate::Constraints,
     source::SourceKind,
-    stream::{PipeWire, StreamSettings},
+    stream::StreamSettings,
 };
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
@@ -186,18 +186,13 @@ fn screen_cast_through_pipewire_matches_limens_screenshot() {
     assert!(d <= 1, "the captured frame differs by {d} at {at:?}");
 
     // The portal, served here on the private bus.
-    let pipewire = PipeWire::start(
+    let backend = Arc::new(LimenBackend::with_capture(
         capture.clone(),
         StreamSettings {
             max_fps: 60,
             dmabuf: true,
         },
-    )
-    .unwrap();
-    let backend = Arc::new(LimenBackend {
-        capture: capture.clone(),
-        pipewire,
-    });
+    ));
     let (client, _service) = async_io::block_on(async {
         let builder = zbus::connection::Builder::address(bus.address.as_str()).unwrap();
         let (service, _) = dbus::serve(

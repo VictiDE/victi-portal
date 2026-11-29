@@ -27,7 +27,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread::JoinHandle,
@@ -196,6 +196,8 @@ struct Inner {
     tx: Mutex<mpsc::Sender<Command>>,
     wake: OwnedFd,
     next_id: AtomicU64,
+    /// False once the connection is lost (the compositor went away).
+    alive: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -240,9 +242,14 @@ impl CaptureClient {
         .context("creating an eventfd")?;
         let thread_wake = wake.try_clone()?;
         let (ready_tx, ready_rx) = mpsc::channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        let thread_alive = Arc::clone(&alive);
         let thread = std::thread::Builder::new()
             .name("wayland".into())
-            .spawn(move || run(conn, rx, thread_wake, ready_tx))?;
+            .spawn(move || {
+                run(conn, rx, thread_wake, ready_tx, &thread_alive);
+                thread_alive.store(false, Ordering::Relaxed);
+            })?;
         ready_rx
             .recv()
             .context("the Wayland thread died while starting")??;
@@ -251,9 +258,17 @@ impl CaptureClient {
                 tx: Mutex::new(tx),
                 wake,
                 next_id: AtomicU64::new(1),
+                alive,
                 thread: Mutex::new(Some(thread)),
             }),
         })
+    }
+
+    /// Whether the connection to the compositor still works. A client
+    /// whose compositor went away (restarted, crashed) stays dead: make a
+    /// new one.
+    pub fn is_alive(&self) -> bool {
+        self.inner.alive.load(Ordering::Relaxed)
     }
 
     fn send(&self, command: Command) {
@@ -547,6 +562,7 @@ fn run(
     rx: mpsc::Receiver<Command>,
     wake: OwnedFd,
     ready: mpsc::Sender<anyhow::Result<()>>,
+    alive: &AtomicBool,
 ) {
     let mut queue: EventQueue<State> = conn.new_event_queue();
     let qh = queue.handle();
@@ -657,6 +673,7 @@ fn run(
         state.expire_waits();
     }
     // The compositor is gone: every session ends.
+    alive.store(false, Ordering::Relaxed);
     for (_, mut session) in state.sessions.drain() {
         (session.events)(SessionEvent::Stopped);
         for (_, done) in session.queued.drain(..) {

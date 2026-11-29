@@ -10,6 +10,7 @@
 #![allow(dead_code)]
 
 pub mod limen;
+pub mod portal;
 
 use std::{
     io::{BufRead, BufReader},
@@ -36,6 +37,14 @@ impl TestDir {
 
     pub fn path(&self) -> &Path {
         &self.0
+    }
+
+    /// `run/`, the private `XDG_RUNTIME_DIR`, made if it is not there.
+    pub fn run(&self) -> PathBuf {
+        let run = self.0.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        run
     }
 }
 
