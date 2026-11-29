@@ -2,7 +2,10 @@
 //! by the `victi-portal` binary on headless limen, is a dialog of the
 //! portal's on AT-SPI, read and pressed by an assistive technology's side
 //! (`tests/atspi.py`, scaena's `tests/limen/atspi.py`) as a screen reader
-//! would. Everything on private buses: the test's session bus with AT-SPI's
+//! would: its parts, where its own focus is (the portal keeps the keyboard
+//! focus itself and says it with `Instance::set_focus`), and a press. Then
+//! the Access dialog: Deny focused first, Tab to Allow, Deny pressed.
+//! Everything on private buses: the test's session bus with AT-SPI's
 //! bus launcher on it, never the user's.
 //!
 //! Skipped (with a message) without `LIMEN_BIN`, the shell's `lib/` next to
@@ -27,6 +30,15 @@ use victi_portal::dbus::BUS_NAME;
 use zbus::zvariant::Value;
 
 const SIZE: (u32, u32) = (1280, 720);
+const TAB: u32 = 15;
+const SHIFT: u32 = 42;
+
+/// Whether AT-SPI says the node has the focus.
+fn focused(n: &serde_json::Value) -> bool {
+    n["states"]
+        .as_array()
+        .is_some_and(|s| s.iter().any(|s| s == "focused"))
+}
 
 fn scenes() -> Option<PathBuf> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/scenes");
@@ -223,34 +235,9 @@ fn the_consent_dialog_is_read_over_at_spi() {
     let ready = |n: &[serde_json::Value]| {
         n.iter().any(|n| n["name"] == "Cancel") && n.iter().any(|n| n["name"] == "Windows")
     };
-    // Read until the buttons stay where they are: an agent's press goes to
-    // where the button was when it was asked (scaena moves its hand there
-    // over 300 ms), so the dialog must be laid out for good first (its
-    // fonts load after its first frames).
-    let boxes = |n: &[serde_json::Value]| {
-        n.iter()
-            .filter(|n| n["role"] == "push button" || n["role"] == "button")
-            .map(|n| n["window"].clone())
-            .collect::<Vec<_>>()
-    };
-    let mut nodes = atspi.tree_until("Share your screen", ready);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        std::thread::sleep(Duration::from_millis(700));
-        let again = atspi.tree_until("Share your screen", ready);
-        let stable = boxes(&again) == boxes(&nodes);
-        if !stable {
-            println!(
-                "the buttons moved: {:?} -> {:?}",
-                boxes(&nodes),
-                boxes(&again)
-            );
-        }
-        nodes = again;
-        if stable || Instant::now() > deadline {
-            break;
-        }
-    }
+    // (A press over AT-SPI acts on the node itself, since scaena 6d93896:
+    // no need to wait for the dialog's layout to settle first.)
+    let nodes = atspi.tree_until("Share your screen", ready);
     for n in &nodes {
         println!(
             "{}{} «{}» {} {}",
@@ -294,6 +281,29 @@ fn the_consent_dialog_is_read_over_at_spi() {
         assert!(!all.contains(hidden), "«{hidden}» was told: {all}");
     }
 
+    // The dialog's own focus, told as the focused node: first the screen's
+    // card (the first entry of the first tab), then where Tab takes it.
+    let focused_after = |what: &str, want: &dyn Fn(&serde_json::Value) -> bool| {
+        let nodes = atspi.tree_until("Share your screen", |n| {
+            n.iter().any(|n| focused(n) && want(n))
+        });
+        let f: Vec<_> = nodes.iter().filter(|n| focused(n)).collect();
+        assert!(
+            f.len() == 1 && want(f[0]),
+            "{what}: the focused nodes are {f:?}\n{}",
+            log()
+        );
+    };
+    focused_after("at first", &|n| {
+        n["role"] == "list item" || n["role"] == "table cell" || n["role"] == "item"
+    });
+    limen.key(&[], TAB);
+    focused_after("after Tab", &|n| n["name"] == "Cancel");
+    limen.key(&[], TAB);
+    focused_after("after Tab, Tab", &|n| n["name"] == "Share");
+    limen.key(&[SHIFT], TAB);
+    focused_after("after Shift+Tab", &|n| n["name"] == "Cancel");
+
     // Cancel, pressed through AT-SPI: the request is cancelled. (A press
     // the bridge does not answer in time is tried again; the dialog is
     // ended with Escape if none works, so the test never hangs.)
@@ -323,6 +333,64 @@ fn the_consent_dialog_is_read_over_at_spi() {
         log()
     );
     common::wait_for("the overlay to go", Duration::from_secs(20), || {
+        limen.layers("victi-portal") == 0
+    });
+
+    // The Access dialog: Deny has the focus first, and a screen reader
+    // hears it; Tab takes it to Allow; Deny pressed over AT-SPI denies.
+    let address = bus.address.clone();
+    let asked = std::thread::spawn(move || {
+        async_io::block_on(async move {
+            let client = portal::connect_frontend(&address).await;
+            let r: (u32, HashMap<String, zbus::zvariant::OwnedValue>) = portal::call(
+                &client,
+                "org.freedesktop.impl.portal.Access",
+                "AccessDialog",
+                &(
+                    portal::path("/org/freedesktop/portal/desktop/request/t/access"),
+                    "org.example.Test",
+                    "",
+                    "Allow it to take a screenshot?",
+                    "",
+                    "",
+                    HashMap::<&str, Value<'_>>::new(),
+                ),
+            )
+            .await
+            .unwrap();
+            r.0
+        })
+    });
+    limen.wait_layers("victi-portal", 1);
+    let title = "Allow it to take a screenshot?";
+    let focused_in = |what: &str, want: &str| {
+        let nodes = atspi.tree_until(title, |n| n.iter().any(|n| focused(n) && n["name"] == want));
+        let f: Vec<_> = nodes.iter().filter(|n| focused(n)).collect();
+        assert!(
+            f.len() == 1 && f[0]["name"] == want,
+            "{what}: the focused nodes are {f:?}\n{}",
+            log()
+        );
+    };
+    focused_in("at first", "Deny");
+    limen.key(&[], TAB);
+    focused_in("after Tab", "Allow");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !asked.is_finished() && Instant::now() < deadline {
+        let out = atspi.client(&[title, "press", "Deny"]);
+        println!("{}", String::from_utf8_lossy(&out.stdout));
+        let pressed = Instant::now();
+        while !asked.is_finished() && pressed.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    if !asked.is_finished() {
+        limen.key(&[], 1);
+        let _ = asked.join();
+        panic!("Deny pressed over AT-SPI did not deny\n{}", log());
+    }
+    assert_eq!(asked.join().unwrap(), 1, "denied\n{}", log());
+    common::wait_for("the dialog to go", Duration::from_secs(20), || {
         limen.layers("victi-portal") == 0
     });
 }

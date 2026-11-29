@@ -265,6 +265,17 @@ impl Stage {
         }
     }
 
+    /// Where the dialog's own focus is, for assistive technologies: the
+    /// zone of that name (`Instance::set_focus`), told when it changes.
+    /// The dialogs keep the keyboard focus themselves (the scenes only draw
+    /// the ring), so without this a screen reader would hear none move.
+    fn focus(&mut self, zone: &str) {
+        if self.sent.get("focus").map(String::as_str) != Some(zone) {
+            self.instance.set_focus(Some(zone));
+            self.sent.insert("focus".into(), zone.to_string());
+        }
+    }
+
     fn text(&mut self, name: &str, value: &str) {
         let key = format!("t {name}");
         if self.sent.get(&key).map(String::as_str) != Some(value) {
@@ -743,12 +754,36 @@ fn show_sources(stage: &mut Stage, dialog: &Dialog, pictures: &mut Pictures, sca
             _ => 0,
         },
     );
+    stage.focus(&sources_zone(view.focus, view.tab));
     stage.fact("multiple", view.multiple);
     stage.fact("offer_pointer", view.pointer.is_some());
     stage.fact("pointer_on", view.pointer.unwrap_or(false));
     stage.fact("offer_remember", view.remember.is_some());
     stage.fact("remember_on", view.remember.unwrap_or(false));
     stage.fact("can_confirm", view.can_confirm);
+}
+
+/// The picker's zone (`picker.scn`) that has the focus: the shown tab,
+/// a card, a switch (`portal/focusable.scn`'s `pswitch.N`, which the
+/// library's name prefixes) or a button (`Focusable.pbutton.N`).
+fn sources_zone(focus: sources::Focus, tab: usize) -> String {
+    match focus {
+        sources::Focus::Tabs => format!("tabhit.{tab}"),
+        sources::Focus::Item(i) => format!("card.{i}"),
+        sources::Focus::Pointer => "Focusable.pswitch.0".into(),
+        sources::Focus::Remember => "Focusable.pswitch.1".into(),
+        sources::Focus::Cancel => "Focusable.pbutton.0".into(),
+        sources::Focus::Confirm => "Focusable.pbutton.1".into(),
+    }
+}
+
+/// The Access dialog's zone (`access.scn`) that has the focus.
+fn access_zone(focus: access::Focus) -> String {
+    match focus {
+        access::Focus::Toggle(j) => format!("Focusable.pswitch.{j}"),
+        access::Focus::Deny => "Focusable.pbutton.0".into(),
+        access::Focus::Grant => "Focusable.pbutton.1".into(),
+    }
 }
 
 /// Grid rows shown: as many as the fullest tab needs, one or two.
@@ -1299,6 +1334,7 @@ fn run_access(ctx: &Ctx, q: &AccessQuestion) -> anyhow::Result<Option<access::Ou
                 _ => 0,
             },
         );
+        stage.focus(&access_zone(d.focus()));
     };
     show(&mut stage, &dialog);
     let sheet = stage.attach(
@@ -1675,6 +1711,74 @@ mod tests {
             scene_dirs(Some("".into()), None).last(),
             Some(&PathBuf::from(INSTALLED_SCENES))
         );
+    }
+
+    /// The zones the focus is told on are the ones the scenes write (a
+    /// renamed zone would leave a screen reader hearing nothing; the names
+    /// on screen are checked over AT-SPI by tests/atspi.rs).
+    #[test]
+    fn the_focus_is_told_on_zones_the_scenes_have() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/scenes/portal");
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+        let (picker, access_scn, focusable) = (
+            read("picker.scn"),
+            read("access.scn"),
+            read("focusable.scn"),
+        );
+        assert!(focusable.contains("library Focusable {"));
+        assert!(focusable.contains("zone box pbutton.$id {"));
+        assert!(focusable.contains("zone box pswitch.$id {"));
+        assert!(picker.contains("zone box tabhit.$k {"));
+        assert!(picker.contains("zone box card.$i {"));
+        for (focus, zone, call) in [
+            (sources::Focus::Tabs, "tabhit.1", None),
+            (sources::Focus::Item(4), "card.4", None),
+            (
+                sources::Focus::Pointer,
+                "Focusable.pswitch.0",
+                Some("NamedSwitch(0, pointer_on"),
+            ),
+            (
+                sources::Focus::Remember,
+                "Focusable.pswitch.1",
+                Some("NamedSwitch(1, remember_on"),
+            ),
+            (
+                sources::Focus::Cancel,
+                "Focusable.pbutton.0",
+                Some("NamedButton(0, \"Cancel\""),
+            ),
+            (
+                sources::Focus::Confirm,
+                "Focusable.pbutton.1",
+                Some("NamedButton(1, confirm_label"),
+            ),
+        ] {
+            assert_eq!(sources_zone(focus, 1), zone);
+            if let Some(call) = call {
+                assert!(picker.contains(call), "{call}");
+            }
+        }
+        for (focus, zone, call) in [
+            (
+                access::Focus::Toggle(2),
+                "Focusable.pswitch.2",
+                "NamedSwitch(j, tg[j].on",
+            ),
+            (
+                access::Focus::Deny,
+                "Focusable.pbutton.0",
+                "NamedButton(0, deny_label",
+            ),
+            (
+                access::Focus::Grant,
+                "Focusable.pbutton.1",
+                "NamedButton(1, grant_label",
+            ),
+        ] {
+            assert_eq!(access_zone(focus), zone);
+            assert!(access_scn.contains(call), "{call}");
+        }
     }
 
     /// The scenes this checkout ships load (with the shell's library next

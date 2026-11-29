@@ -25,6 +25,7 @@ import "../lib/tokens.scn"
 import "../lib/materials.scn"
 import "../lib/glass.scn"
 import "../lib/controls.scn"
+import "focusable.scn"
 
 scene Access {
     surface { size: full, full }
@@ -132,7 +133,7 @@ scene Access {
             group {
                 move: pad, toggles_y + j * (28 * ui + space_2 * ui)
                 show: j < nt
-                Switch(tg[j].on, press_toggle, j, tg.$j.label, if(focus_kind == 0 and focus_item == j, 1, 0)) { }
+                NamedSwitch(j, tg[j].on, press_toggle, j, tg.$j.label, if(focus_kind == 0 and focus_item == j, 1, 0)) { }
                 text tg.$j.label {
                     at: 44 * ui, 10 * ui
                     anchor: left center
@@ -148,8 +149,8 @@ scene Access {
             at: cw - pad, buttons_y
             anchor: right top
             gap: space_2 * ui
-            Button(deny_label, press_deny, 0, false, if(focus_kind == 1, 1, 0)) { }
-            Button(grant_label, press_grant, 0, true, if(focus_kind == 2, 1, 0)) { }
+            NamedButton(0, deny_label, press_deny, 0, false, if(focus_kind == 1, 1, 0)) { }
+            NamedButton(1, grant_label, press_grant, 0, true, if(focus_kind == 2, 1, 0)) { }
         }
     }
 }

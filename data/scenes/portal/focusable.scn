@@ -1,0 +1,57 @@
+// focusable: the shell's Button and Switch (lib/controls.scn), drawn the
+// same, with a zone of a name of their own: `pbutton.ID` and `pswitch.ID`,
+// `Focusable.pbutton.ID` and `Focusable.pswitch.ID` from outside.
+//
+// victi-portal keeps the dialogs' keyboard focus itself and tells assistive
+// technologies where it is by the zone's name (scaena's
+// `Instance::set_focus`). Inside a copy of the shell's components every
+// zone is called `hit` (with the copy's number after it, `hit#Button57`,
+// which changes whenever the library does), so a name the portal can say
+// needs zones named here. The look is the shell's: keep these in step with
+// lib/controls.scn's Button and Switch.
+//
+// A scene that uses these imports lib/tokens.scn and lib/controls.scn and
+// includes lib/theme.scn, as for the shell's.
+
+language 0.9
+
+library Focusable {
+    // The shell's Button; its zone is `pbutton.ID` (ID a number known when the
+    // scene is read).
+    component NamedButton(id: number, label: text, press: event, value: number = 0, primary: bool = false, focus: number = 0) {
+        size: btn.width, btn.height
+        box { from: 0, 0; size: btn.width, btn.height; corner: radius_md
+              color: if(primary, accent, fg)
+              opacity: if(primary, 100% - 12% * pbutton.$id.pressed, if(contrast_on, 0%, 9%) + 7% * pbutton.$id.hover + 7% * pbutton.$id.pressed) }
+        box { from: 0, 0; size: btn.width, btn.height; corner: radius_md; stroke: border_w; color: fg
+              opacity: if(contrast_on and not primary, 100%, 0%) }
+        row btn {
+            at: 0, 0
+            padding: space_1 * ui + 2
+            align: center
+            space space_1 * ui
+            text label { size: size_small; weight: weight_medium; color: if(primary, on_accent, fg); family: font }
+            space space_1 * ui
+        }
+        FocusRing(btn.width, btn.height, radius_md, focus) { }
+        zone box pbutton.$id { from: 0, 0; size: btn.width, btn.height; corner: radius_md; cursor: pointer; role: button; label: label }
+        on press pbutton.$id { emit press(value) }
+    }
+
+    // The shell's Switch; its zone is `pswitch.ID`.
+    component NamedSwitch(id: number, on: bool, press: event, value: number = 0, name: text = "", focus: number = 0) {
+        let tw = round(34 * ui)
+        let th = round(20 * ui)
+        let kn = th - 6
+        size: tw, th
+        prop knob = 0 ~motion_fast
+        follow knob = if(on, 1, 0)
+        let k = if(still, if(on, 1, 0), knob)
+        box { from: 0, 0; size: tw, th; corner: radius_sm + 2; color: mix(fg, accent, k)
+              opacity: if(contrast_on, 100%, mix(22%, 100%, k)) }
+        box { from: 3 + k * (tw - th), 3; size: kn, kn; corner: radius_sm; color: if(contrast_on, if(on, on_accent, solid_plate), if(on, on_accent, #ffffff)) }
+        FocusRing(tw, th, radius_sm + 2, focus)
+        zone box pswitch.$id { from: 0, 0; size: tw, th; corner: radius_sm + 2; cursor: pointer; role: toggle; label: name; checked: on }
+        on press pswitch.$id { emit press(value) }
+    }
+}

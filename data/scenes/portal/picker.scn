@@ -42,6 +42,7 @@ import "../lib/tokens.scn"
 import "../lib/materials.scn"
 import "../lib/glass.scn"
 import "../lib/controls.scn"
+import "focusable.scn"
 
 scene Picker {
     surface { size: full, full }
@@ -326,7 +327,7 @@ scene Picker {
         group {
             move: pad, options_y
             show: offer_pointer
-            Switch(pointer_on, press_pointer, 0, "Show the pointer", if(focus_kind == 2, 1, 0)) { }
+            NamedSwitch(0, pointer_on, press_pointer, 0, "Show the pointer", if(focus_kind == 2, 1, 0)) { }
             text "Show the pointer" {
                 at: 44 * ui, 10 * ui
                 anchor: left center
@@ -338,7 +339,7 @@ scene Picker {
         group {
             move: pad + if(offer_pointer, 220 * ui, 0), options_y
             show: offer_remember
-            Switch(remember_on, press_remember, 0, "Remember this choice", if(focus_kind == 3, 1, 0)) { }
+            NamedSwitch(1, remember_on, press_remember, 0, "Remember this choice", if(focus_kind == 3, 1, 0)) { }
             text "Remember this choice" {
                 at: 44 * ui, 10 * ui
                 anchor: left center
@@ -353,13 +354,13 @@ scene Picker {
             at: pw - pad, buttons_y
             anchor: right top
             gap: space_2 * ui
-            Button("Cancel", press_cancel, 0, false, if(focus_kind == 4, 1, 0)) { }
+            NamedButton(0, "Cancel", press_cancel, 0, false, if(focus_kind == 4, 1, 0)) { }
             group {
                 opacity: if(can_confirm, 100%, opacity_disabled)
                 size: confirm_btn.width, confirm_btn.height
                 row confirm_btn {
                     at: 0, 0
-                    Button(confirm_label, press_confirm, 0, true, if(focus_kind == 5, 1, 0)) { }
+                    NamedButton(1, confirm_label, press_confirm, 0, true, if(focus_kind == 5, 1, 0)) { }
                 }
             }
         }
