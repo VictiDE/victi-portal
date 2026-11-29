@@ -33,6 +33,8 @@ fn answer<T>(limen: &Limen, asked: std::thread::JoinHandle<T>) -> T {
     while !asked.is_finished() {
         if limen.layers("victi-portal") == 1 {
             limen.wait_layers("victi-portal", 1);
+            // A dialog takes no confirmation in its first half second.
+            std::thread::sleep(Duration::from_millis(800));
             limen.key(&[], RIGHT);
             limen.key(&[], ENTER);
             common::wait_for("the question to go", Duration::from_secs(20), || {
