@@ -285,7 +285,21 @@ fn screen_cast_through_pipewire_matches_limens_screenshot() {
         });
         let frame = decode(&seen.lock().unwrap());
         frame.save_png(&out.join("pipewire-window.png")).unwrap();
-        eprintln!("window stream: {:?}", seen.lock().unwrap().format);
+        let first = seen.lock().unwrap().format.unwrap();
+        eprintln!("window stream: {first:?}");
+        // Another window makes the columns narrower: the window's buffer
+        // size changes, limen fails the frame in flight with
+        // buffer_constraints, and the stream renegotiates to the new size.
+        limen.spawn_client(&["--window", "w9=ffff00"]);
+        limen.wait_window("w9");
+        common::wait_for("the window stream at its new size", Duration::from_secs(20), || {
+            let s = seen.lock().unwrap();
+            s.format.is_some_and(|f| f.1 != first.1)
+                && s.last.as_ref().is_some_and(|(b, stride)| b.len() == stride * s.format.unwrap().1.1 as usize)
+        });
+        let resized = decode(&seen.lock().unwrap());
+        resized.save_png(&out.join("pipewire-window-resized.png")).unwrap();
+        eprintln!("window stream after a resize: {:?}", seen.lock().unwrap().format);
         stop.store(true, Ordering::Relaxed);
         consumer.join().unwrap();
     }

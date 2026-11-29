@@ -75,6 +75,9 @@ impl Config {
     /// Where screenshots go.
     pub fn screenshot_dir(&self) -> PathBuf {
         if let Some(dir) = &self.screenshot_dir {
+            if let (Ok(rest), Some(home)) = (dir.strip_prefix("~"), std::env::var_os("HOME")) {
+                return PathBuf::from(home).join(rest);
+            }
             return dir.clone();
         }
         if let Some(dir) = std::env::var_os("XDG_PICTURES_DIR").filter(|d| !d.is_empty()) {
