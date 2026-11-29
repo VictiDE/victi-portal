@@ -263,7 +263,7 @@ The logind bus is the system bus, or `VICTI_PORTAL_LOGIND_BUS`. A part that cann
 
 ## Wallpaper
 
-`SetWallpaperURI` takes a `file://` picture, copies it to `$XDG_DATA_HOME/victi/wallpapers/` (the application's file may go away, or be in its sandbox), shows it in the Access dialog when the application asks for a preview (`show-preview`), and runs the `wallpaper` command of `portal.toml` (`VICTI_PORTAL_WALLPAPER`) with the copy's path and `background`, `lockscreen` or `both` (`set-on`, default `both`); its exit status is the answer. The default is `victi-shell msg wallpaper set PATH TARGET`. victi-shell has that order (supervisor/src/control.rs): it takes `background` and `both` as the desktop's wallpaper and refuses `lockscreen`, as the lock screen has no wallpaper of its own, so a request for the lock screen alone fails. The two have not been run together. The frontend asks Access ("Allow Apps to Set Backgrounds?") before it calls the backend, the first time.
+`SetWallpaperURI` takes a `file://` picture, copies it to `$XDG_DATA_HOME/victi/wallpapers/` (the application's file may go away, or be in its sandbox), shows it in the Access dialog when the application asks for a preview (`show-preview`), and runs the `wallpaper` command of `portal.toml` (`VICTI_PORTAL_WALLPAPER`) with the copy's path and `background`, `lockscreen` or `both` (`set-on`, default `both`); its exit status is the answer. The default is `victi-shell msg wallpaper set PATH TARGET`. victi-shell has that order (supervisor/src/control.rs): it takes `background` and `both` as the desktop's wallpaper and refuses `lockscreen`, as the lock screen has no wallpaper of its own, so a request for the lock screen alone fails (response 2; the shell's reason is in the portal's log). `tests/wallpaper.rs` runs the two together: the real supervisor with its wallpaper scene under scaena on headless limen, an application asking through xdg-desktop-portal, the portal running its default command; `background` and `both` change the picture on screen, `lockscreen` fails and leaves it. The frontend asks Access ("Allow Apps to Set Backgrounds?") before it calls the backend, the first time.
 
 ## Notification
 
@@ -313,7 +313,7 @@ Global shortcuts are the window manager's: metator binds keys through limen (`li
 - `tests/access.rs`: through the real frontend, `org.freedesktop.portal.Screenshot` asks our Access: granted with the keyboard, denied with Escape and with Enter on Deny (dark, light, high contrast), refused while a fake logind says the session is locked.
 - `tests/cursor.rs`: cursor mode metadata: the pointer's position and limen's 14 × 20 arrow in the cursor meta, and cursor-only buffers when only the pointer moves.
 - `tests/inhibit.rs`: through the real frontend with a fake logind: `sleep:idle` held with the reason, no idleness for an `ext-idle-notify-v1` client while inhibited and idleness after the request is closed, a monitor hearing the lock.
-- `tests/wallpaper.rs`: through the real frontend: set (copied, handed to a stand-in command), previewed in the dialog and cancelled, and failing without the command.
+- `tests/wallpaper.rs`: through the real frontend: set (copied, handed to a stand-in command), previewed in the dialog and cancelled, and failing without the command; then with the real shell (`victi-shell` and scaena's release builds next to this checkout, or `VICTI_SHELL_BIN` and `VICTI_SCAENA_BIN`; skipped without them): `background` and `both` shown on screen (checked on limen's picture), `lockscreen` alone failing with the picture kept.
 - `tests/notification.rs`: Notification through the frontend and xdg-desktop-portal-gtk to a stand-in `org.freedesktop.Notifications`.
 - `tests/consent.rs`: through the real frontend with the scenes and `source` set (but not `unattended`): a cast, an interactive screenshot and `PickColor` each show the portal's dialog and Escape answers 1 with nothing captured or written; Enter pressed the moment the picker appears is ignored; a non-interactive screenshot shows our Access, and Escape denies it; a direct call from another process is refused; while locked every one of them fails and no dialog opens.
 - `tests/frontend_rules.rs`: what the installed frontend asks before it calls a backend (above).
@@ -348,7 +348,7 @@ From scaena (the embedding, `victi/library.md`):
 
 From victi-shell:
 
-1. **`victi-shell msg wallpaper set PATH background|lockscreen|both`**: the command the Wallpaper portal runs (exit status 0 when set). Done in victi-shell (`lockscreen` alone is refused).
+1. **`victi-shell msg wallpaper set PATH background|lockscreen|both`**: the command the Wallpaper portal runs (exit status 0 when set). Done in victi-shell (`lockscreen` alone is refused), and tested together (`tests/wallpaper.rs`).
 2. The bar reading `org.victi.portal.Captures1` for the indicator's tooltip and a "Stop sharing" item calling `Stop` (today the portal lights `capture.active` through `victi-shell msg bar capture on|off`).
 3. The portal's scenes installed with the shell's (`PREFIX/share/victi/scenes/portal/`), or moved into victi-shell; they import `../lib/`.
 4. In `lib/controls.scn`, the primary `Button` keeps white text on the accent in high contrast (about 3.3:1 on the default accent): a high-contrast primary button could be the text colour on the plate.
