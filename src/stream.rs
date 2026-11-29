@@ -52,6 +52,10 @@ use crate::{
     source::SourceInfo,
 };
 
+/// How long to wait for new constraints after a frame failed with
+/// `buffer_constraints` before opening a new session.
+const CONSTRAINTS_WAIT: Duration = Duration::from_millis(500);
+
 /// What `Start` reports for a stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamStarted {
@@ -220,8 +224,46 @@ impl Drop for Ticker {
 
 /// One PipeWire buffer, which is also a `wl_buffer` of the session.
 struct Slot {
-    _fds: Vec<OwnedFd>,
-    _bo: Option<Allocated>,
+    fds: Vec<OwnedFd>,
+    bo: Option<Allocated>,
+    size: (u32, u32),
+    format: crate::format::PixelFormat,
+    /// Shared memory: row stride and size.
+    shm: Option<(u32, u32)>,
+}
+
+impl Slot {
+    /// The buffer again, for a new capture session.
+    fn spec(&self) -> std::io::Result<BufferSpec> {
+        let memory = match (&self.bo, self.shm) {
+            (Some(bo), _) => BufferMemory::Dmabuf {
+                modifier: bo.modifier,
+                planes: bo
+                    .planes
+                    .iter()
+                    .map(|p| {
+                        Ok(crate::capture::Plane {
+                            fd: p.fd.try_clone()?,
+                            offset: p.offset,
+                            stride: p.stride,
+                        })
+                    })
+                    .collect::<std::io::Result<_>>()?,
+            },
+            (None, Some((stride, size))) => BufferMemory::Shm {
+                fd: self.fds[0].try_clone()?,
+                offset: 0,
+                stride,
+                pool_size: size,
+            },
+            (None, None) => return Err(std::io::Error::other("an empty slot")),
+        };
+        Ok(BufferSpec {
+            size: self.size,
+            format: self.format,
+            memory,
+        })
+    }
 }
 
 struct StreamData {
@@ -229,6 +271,9 @@ struct StreamData {
     paint_cursors: bool,
     /// A format was agreed on before (the next one needs a new session).
     negotiated: bool,
+    /// limen failed a frame with `buffer_constraints` at this time and
+    /// new constraints have not come yet.
+    awaiting_constraints: Option<Instant>,
     source: SourceInfo,
     negotiator: Option<Negotiator>,
     allocator: Option<Rc<DmabufAllocator>>,
@@ -339,6 +384,7 @@ impl Ctx {
                         session,
                         paint_cursors: request.paint_cursors,
                         negotiated: false,
+                        awaiting_constraints: None,
                         source: request.source,
                         negotiator: None,
                         allocator: None,
@@ -438,6 +484,7 @@ impl Ctx {
         }
         let changed = {
             let mut d = entry.data.borrow_mut();
+            d.awaiting_constraints = None;
             let allocator = if self.settings.dmabuf {
                 constraints.dmabuf_device.and_then(|dev| self.allocator(dev))
             } else {
@@ -706,8 +753,11 @@ impl Ctx {
                     };
                     Ok((
                         Slot {
-                            _fds: vec![fd],
-                            _bo: None,
+                            fds: vec![fd],
+                            bo: None,
+                            size,
+                            format,
+                            shm: Some((plan.stride, plan.size)),
                         },
                         spec,
                     ))
@@ -750,8 +800,11 @@ impl Ctx {
                     };
                     Ok((
                         Slot {
-                            _fds: Vec::new(),
-                            _bo: Some(allocated),
+                            fds: Vec::new(),
+                            bo: Some(allocated),
+                            size,
+                            format,
+                            shm: None,
                         },
                         spec,
                     ))
@@ -805,7 +858,27 @@ impl Ctx {
             return;
         };
         let session = {
-            let d = entry.data.borrow();
+            let mut d = entry.data.borrow_mut();
+            if let Some(since) = d.awaiting_constraints {
+                if since.elapsed() < CONSTRAINTS_WAIT {
+                    self.ticker.at(since + CONSTRAINTS_WAIT);
+                    return;
+                }
+                // No new constraints came: a fresh session reports the
+                // current ones.
+                tracing::info!(stream = id, "no new constraints after a failed frame; new session");
+                d.awaiting_constraints = None;
+                let (old, source, paint) = (d.session, d.source.clone(), d.paint_cursors);
+                self.capture.close_session(old);
+                d.session = self.open_session(id, &source, paint);
+                // The buffers stay; the new session needs them too.
+                for (slot_id, slot) in &d.slots {
+                    match slot.spec() {
+                        Ok(spec) => self.capture.add_buffer(d.session, *slot_id, spec),
+                        Err(err) => tracing::warn!("cannot register a buffer again: {err}"),
+                    }
+                }
+            }
             if !d.streaming || d.in_flight.is_some() || d.step.is_none() || d.slots.is_empty() {
                 return;
             }
@@ -917,8 +990,13 @@ impl Ctx {
                         }
                         return;
                     }
-                    // New constraints follow; they renegotiate.
-                    FailReason::BufferConstraints => {}
+                    // New constraints follow; they renegotiate. Wait for
+                    // them instead of failing again.
+                    FailReason::BufferConstraints => {
+                        let now = Instant::now();
+                        entry.data.borrow_mut().awaiting_constraints = Some(now);
+                        retry = Some(now + CONSTRAINTS_WAIT);
+                    }
                     FailReason::Unknown => {
                         retry = Some(Instant::now() + Duration::from_millis(16));
                     }

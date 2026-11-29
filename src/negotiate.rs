@@ -159,6 +159,7 @@ impl Negotiator {
             return false;
         }
         let before = self.offers();
+        let resized = constraints.size != self.constraints.size;
         let dmabuf_was_possible = self.dmabuf || self.constraints.dmabuf_device.is_some();
         self.dmabuf = dmabuf_was_possible && constraints.dmabuf_device.is_some();
         if constraints.size != self.constraints.size {
@@ -171,7 +172,7 @@ impl Negotiator {
         {
             self.fixated = None;
         }
-        before != self.offers()
+        resized || before != self.offers()
     }
 
     /// The modifiers of `format` that may be offered.
@@ -556,6 +557,15 @@ mod tests {
             n.offers()[0].modifiers,
             Some(Modifiers::Choose(_))
         ));
+    }
+
+    #[test]
+    fn a_new_size_alone_is_a_change() {
+        let mut n = Negotiator::new(constraints(), false);
+        let mut smaller = constraints();
+        smaller.size = (89, 416);
+        assert!(n.set_constraints(smaller));
+        assert_eq!(n.size(), (89, 416));
     }
 
     #[test]
