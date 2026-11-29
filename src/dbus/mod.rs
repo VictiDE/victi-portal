@@ -10,6 +10,7 @@
 
 pub mod access;
 pub mod captures;
+pub mod inhibit;
 pub mod screencast;
 pub mod screenshot;
 pub mod session;
@@ -26,6 +27,7 @@ use crate::{
     backend::Backend,
     config::Config,
     grants::Grants,
+    inhibit::Inhibitor,
     lock::{LockState, NeverLocked},
     picker::{Configured, Ui},
     restore::Restore,
@@ -85,6 +87,8 @@ pub struct Services {
     pub ui: Arc<dyn Ui>,
     /// Whether the session is locked (no dialog then).
     pub lock: Arc<dyn LockState>,
+    /// What the Inhibit portal holds with.
+    pub inhibitor: Arc<dyn Inhibitor>,
 }
 
 impl Services {
@@ -99,6 +103,7 @@ impl Services {
             backend,
             ui,
             lock: Arc::new(NeverLocked),
+            inhibitor: Arc::new(crate::inhibit::Nothing),
         }
     }
 }
@@ -108,6 +113,7 @@ pub struct Portal {
     pub backend: Arc<dyn Backend>,
     pub ui: Arc<dyn Ui>,
     pub lock: Arc<dyn LockState>,
+    pub inhibitor: Arc<dyn Inhibitor>,
     pub config: Config,
     pub sessions: Mutex<HashMap<OwnedObjectPath, CastSession>>,
     /// Remembered choices.
@@ -126,6 +132,7 @@ impl Portal {
             backend: services.backend,
             ui: services.ui,
             lock: services.lock,
+            inhibitor: services.inhibitor,
             config,
             sessions: Mutex::new(HashMap::new()),
             connection: OnceLock::new(),
@@ -283,6 +290,7 @@ pub async fn serve_with(
         )?
         .serve_at(OBJECT_PATH, settings)?
         .serve_at(OBJECT_PATH, access::Access::new(Arc::clone(&portal)))?
+        .serve_at(OBJECT_PATH, inhibit::Inhibit::new(Arc::clone(&portal)))?
         .serve_at(captures::PATH, captures::Captures::new(Arc::clone(&portal)))?
         .build()
         .await?;

@@ -48,6 +48,10 @@ use wayland_protocols::wp::{
         wp_cursor_shape_device_v1::{self, WpCursorShapeDeviceV1},
         wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
     },
+    idle_inhibit::zv1::client::{
+        zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1,
+        zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
+    },
     viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{
@@ -132,6 +136,19 @@ pub struct Layer {
     subsurfaces: Vec<(WlSurface, WlSubsurface)>,
 }
 
+/// An idle inhibitor and the picture its surface shows; dropping it (with
+/// the overlay) lets the session go idle again.
+pub struct IdleHold {
+    inhibitor: ZwpIdleInhibitorV1,
+    _picture: Picture,
+}
+
+impl Drop for IdleHold {
+    fn drop(&mut self) {
+        self.inhibitor.destroy();
+    }
+}
+
 /// A picture in shared memory, for a surface that is not a scene's.
 pub struct Picture {
     buffer: WlBuffer,
@@ -180,6 +197,7 @@ struct Globals {
     viewporter: Option<WpViewporter>,
     cursor_shape: Option<WpCursorShapeManagerV1>,
     cursor_device: Option<WpCursorShapeDeviceV1>,
+    idle_inhibit: Option<ZwpIdleInhibitManagerV1>,
 }
 
 pub struct Overlay {
@@ -304,6 +322,54 @@ impl Overlay {
             subsurfaces: Vec::new(),
         });
         index
+    }
+
+    /// A one-pixel, fully transparent surface in a corner of the overlay
+    /// layer, taking no input and no room, holding an idle inhibitor: limen
+    /// counts an inhibitor while its surface is drawn, and a layer surface
+    /// is. `None` if the compositor has no `zwp_idle_inhibit_manager_v1`.
+    pub fn hold_idle(&mut self) -> anyhow::Result<Option<IdleHold>> {
+        let Some(manager) = self.g.idle_inhibit.clone() else {
+            return Ok(None);
+        };
+        let surface = self.g.compositor.create_surface(&self.qh, ());
+        let index = self.wl.layers.len();
+        let role = self.g.layer_shell.get_layer_surface(
+            &surface,
+            None,
+            zwlr_layer_shell_v1::Layer::Overlay,
+            "victi-portal-inhibit".into(),
+            &self.qh,
+            index,
+        );
+        use zwlr_layer_surface_v1::Anchor;
+        role.set_anchor(Anchor::Top | Anchor::Left);
+        role.set_size(1, 1);
+        role.set_exclusive_zone(0);
+        role.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
+        let region: WlRegion = self.g.compositor.create_region(&self.qh, ());
+        surface.set_input_region(Some(&region));
+        region.destroy();
+        surface.commit();
+        self.wl.layers.push(Layer {
+            surface: surface.clone(),
+            role,
+            output: None,
+            size: None,
+            closed: false,
+            entered: Vec::new(),
+            preferred_scale: None,
+            subsurfaces: Vec::new(),
+        });
+        self.wait_configured(Duration::from_secs(5))?;
+        let picture = self.picture(1, 1, &[0, 0, 0, 0])?;
+        self.show_picture(&surface, &mut None, &picture, (1, 1), (1, 1));
+        let inhibitor = manager.create_inhibitor(&surface, &self.qh, ());
+        self.flush();
+        Ok(Some(IdleHold {
+            inhibitor,
+            _picture: picture,
+        }))
     }
 
     /// Waits until every layer has its size (or is closed).
@@ -571,6 +637,7 @@ fn bind(list: &GlobalList, qh: &QueueHandle<Wl>) -> anyhow::Result<Globals> {
     let seat = list.bind(qh, 1..=7, ()).ok();
     let viewporter = list.bind(qh, 1..=1, ()).ok();
     let cursor_shape = list.bind(qh, 1..=1, ()).ok();
+    let idle_inhibit = list.bind(qh, 1..=1, ()).ok();
     Ok(Globals {
         compositor,
         subcompositor,
@@ -580,6 +647,7 @@ fn bind(list: &GlobalList, qh: &QueueHandle<Wl>) -> anyhow::Result<Globals> {
         viewporter,
         cursor_shape,
         cursor_device: None,
+        idle_inhibit,
     })
 }
 
@@ -929,4 +997,6 @@ ignore_events!(
     WpViewport => wayland_protocols::wp::viewporter::client::wp_viewport::Event,
     WpCursorShapeManagerV1 => wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::Event,
     WpCursorShapeDeviceV1 => wp_cursor_shape_device_v1::Event,
+    ZwpIdleInhibitManagerV1 => wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::Event,
+    ZwpIdleInhibitorV1 => wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::Event,
 );

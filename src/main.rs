@@ -16,7 +16,11 @@ use victi_portal::{
 /// The dialogs, unless `source` is configured (then the configured choice
 /// answers, as in kiosks and tests) or the scenes cannot be found.
 fn services(backend: Arc<LimenBackend>, config: &Config) -> Services {
-    let configured = Services::configured(backend.clone(), config);
+    let configured = Services {
+        lock: Arc::new(victi_portal::lock::Logind::from_env()),
+        inhibitor: Arc::new(victi_portal::inhibit::Session::from_env()),
+        ..Services::configured(backend.clone(), config)
+    };
     if config.source.is_some() {
         tracing::info!("a source is configured: no picker");
         return configured;
@@ -37,7 +41,6 @@ fn services(backend: Arc<LimenBackend>, config: &Config) -> Services {
                 );
                 return Services {
                     ui: Arc::new(picker),
-                    lock: Arc::new(victi_portal::lock::Logind::from_env()),
                     ..configured
                 };
             }
