@@ -83,10 +83,12 @@ enum Command {
     Stop(u64),
     Session {
         stream: u64,
+        session: SessionId,
         event: SessionEvent,
     },
     Frame {
         stream: u64,
+        session: SessionId,
         buffer: u64,
         result: FrameResult,
     },
@@ -224,6 +226,9 @@ struct Slot {
 
 struct StreamData {
     session: SessionId,
+    paint_cursors: bool,
+    /// A format was agreed on before (the next one needs a new session).
+    negotiated: bool,
     source: SourceInfo,
     negotiator: Option<Negotiator>,
     allocator: Option<Rc<DmabufAllocator>>,
@@ -328,17 +333,12 @@ impl Ctx {
         match command {
             Command::Quit => {}
             Command::Start(id, request) => {
-                let tx = self.tx.clone();
-                let session = self.capture.open_session(
-                    &request.source,
-                    request.paint_cursors,
-                    move |event| {
-                        let _ = tx.send(Command::Session { stream: id, event });
-                    },
-                );
+                let session = self.open_session(id, &request.source, request.paint_cursors);
                 let entry = Entry {
                     data: RefCell::new(StreamData {
                         session,
+                        paint_cursors: request.paint_cursors,
+                        negotiated: false,
                         source: request.source,
                         negotiator: None,
                         allocator: None,
@@ -360,20 +360,32 @@ impl Ctx {
             Command::Stop(id) => self.close(id, false),
             Command::Session {
                 stream,
-                event: SessionEvent::Stopped,
+                session,
+                event,
             } => {
-                tracing::info!(stream, "the capture session stopped");
-                self.close(stream, true);
+                let current = self
+                    .entry(stream)
+                    .is_some_and(|e| e.data.borrow().session == session);
+                if !current {
+                    // A session this stream replaced.
+                    return;
+                }
+                match event {
+                    SessionEvent::Stopped => {
+                        tracing::info!(stream, "the capture session stopped");
+                        self.close(stream, true);
+                    }
+                    SessionEvent::Constraints(constraints) => {
+                        self.constraints(stream, constraints)
+                    }
+                }
             }
-            Command::Session {
-                stream,
-                event: SessionEvent::Constraints(constraints),
-            } => self.constraints(stream, constraints),
             Command::Frame {
                 stream,
+                session,
                 buffer,
                 result,
-            } => self.frame(stream, buffer, result),
+            } => self.frame(stream, session, buffer, result),
             Command::Kick => {
                 let ids: Vec<u64> = self.streams.borrow().keys().copied().collect();
                 for id in ids {
@@ -381,6 +393,19 @@ impl Ctx {
                 }
             }
         }
+    }
+
+    /// Opens a capture session whose events come back as commands.
+    fn open_session(&self, stream: u64, source: &SourceInfo, paint_cursors: bool) -> SessionId {
+        let tx = self.tx.clone();
+        self.capture
+            .open_session_tagged(source, paint_cursors, move |session, event| {
+                let _ = tx.send(Command::Session {
+                    stream,
+                    session,
+                    event,
+                });
+            })
     }
 
     fn allocator(&self, dev: u64) -> Option<Rc<DmabufAllocator>> {
@@ -609,7 +634,24 @@ impl Ctx {
                 }
             }
         };
-        entry.data.borrow_mut().step = Some(step);
+        {
+            let mut d = entry.data.borrow_mut();
+            if d.negotiated {
+                // New buffers for a (re)linked consumer. limen sends the
+                // first frame of a session at once and later ones only on a
+                // change, so a new consumer of an unchanged screen would
+                // wait for a change: start a new session.
+                let old = d.session;
+                let source = d.source.clone();
+                let paint = d.paint_cursors;
+                self.capture.close_session(old);
+                d.session = self.open_session(id, &source, paint);
+                d.in_flight = None;
+                tracing::info!(stream = id, "renegotiated: new capture session");
+            }
+            d.negotiated = true;
+            d.step = Some(step);
+        }
         let mut bytes = vec![pods::buffers(&plan)];
         bytes.extend(pods::metas());
         let mut params: Vec<&libspa::pod::Pod> = bytes.iter().map(|b| pods::as_pod(b)).collect();
@@ -800,18 +842,23 @@ impl Ctx {
         self.capture.capture(session, slot_id, move |result| {
             let _ = tx.send(Command::Frame {
                 stream: id,
+                session,
                 buffer: slot_id,
                 result,
             });
         });
     }
 
-    fn frame(&self, id: u64, slot_id: u64, result: FrameResult) {
+    fn frame(&self, id: u64, session: SessionId, slot_id: u64, result: FrameResult) {
         let Some(entry) = self.entry(id) else {
             return;
         };
         let raw = {
             let mut d = entry.data.borrow_mut();
+            if d.session != session {
+                // From a replaced session; its buffer was given up.
+                return;
+            }
             match d.in_flight {
                 Some((s, raw)) if s == slot_id => {
                     d.in_flight = None;
@@ -843,6 +890,7 @@ impl Ctx {
                         unsafe { stream.queue_raw_buffer(raw) };
                         let _ = self.tx.send(Command::Session {
                             stream: id,
+                            session,
                             event: SessionEvent::Stopped,
                         });
                         return;

@@ -290,6 +290,25 @@ impl CaptureClient {
         id
     }
 
+    /// Like [`Self::open_session`], with the session's id passed to
+    /// `events`, so that events of a session that was replaced can be told
+    /// apart.
+    pub fn open_session_tagged(
+        &self,
+        source: &SourceInfo,
+        paint_cursors: bool,
+        mut events: impl FnMut(SessionId, SessionEvent) + Send + 'static,
+    ) -> SessionId {
+        let id = self.next_id();
+        self.send(Command::OpenSession {
+            id,
+            source: source.clone(),
+            paint_cursors,
+            events: Box::new(move |e| events(id, e)),
+        });
+        id
+    }
+
     pub fn close_session(&self, session: SessionId) {
         self.send(Command::CloseSession(session));
     }

@@ -44,3 +44,6 @@ pipewire-sys = "0.10"
 # dmabufs for PipeWire buffers.
 gbm = { version = "0.18", default-features = false }
 drm-fourcc = "2.2"
+
+[dev-dependencies]
+serde_json = "1"
