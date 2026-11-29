@@ -10,7 +10,7 @@ Applications ask `xdg-desktop-portal` for things Wayland does not give them dire
 |---|---|---|
 | `org.freedesktop.impl.portal.ScreenCast` (version 5) | `victi-portal` | done: outputs and windows, dmabuf and shared memory, hidden or embedded cursor, restore tokens |
 | `org.freedesktop.impl.portal.Screenshot` (version 2) | `victi-portal` | done: `Screenshot` (non-interactive), `PickColor` (the pixel under the pointer) |
-| `org.freedesktop.impl.portal.Settings` (colour scheme, accent colour, contrast) | `victi-portal` | not done |
+| `org.freedesktop.impl.portal.Settings` (version 2) | `victi-portal` | done: `ReadAll`, `Read`, `SettingChanged`; colour scheme, accent, contrast, reduced motion, and the `org.gnome.desktop.interface` keys that map (below) |
 | `org.freedesktop.impl.portal.RemoteDesktop` | `victi-portal` | later: input injection needs a protocol in limen first |
 | `FileChooser`, `Access` and the rest | `xdg-desktop-portal-gtk`, for now | `data/victi-portals.conf` routes them |
 
@@ -110,14 +110,23 @@ xdg-desktop-portal keeps the tokens and the data behind them. victi-portal descr
 
 ## Theme
 
-Not done. `Settings` is to watch the shared settings of `victi-config` and answer `Settings.Read`, emitting `SettingChanged` on a change, so GTK and Qt applications follow light or dark and the accent colour without a restart. Until then `default=gtk` in `victi-portals.conf` covers it.
+`org.freedesktop.impl.portal.Settings` (version 2) at the same object path. `src/settings.rs` is the mapping and the store, `src/dbus/settings.rs` the interface.
+
+- Sources: `victi.toml` (`SharedConfig`, `[appearance]`) and `limen.toml` (`LimenConfig`, `[cursor]`), both read with `victi-config`'s `load_dir` at start and followed with its `watch` (two watchers, one per file). The directory: `--config-dir`, else `VICTI_CONFIG_DIR`, else `victi-config`'s (`$XDG_CONFIG_HOME/victi`, `~/.config/victi`); the launcher of victi-session does not pass `--config-dir` to the portal yet, so the portal started by it follows `XDG_CONFIG_HOME`.
+- A `Store` keeps the last good appearance and cursor. When a watcher delivers a new valid value it recomputes the table, compares it with the old one and sends each changed key to a task on the connection that emits `SettingChanged`: a rewrite that changes only the scheme sends the scheme's keys, not all of them. An invalid file is a warning and keeps the last value; a file that is invalid at start means the defaults.
+- Keys (type, source): `org.freedesktop.appearance` `color-scheme` (u; dark 1, light 2; the file always has a scheme, so 0 is never sent), `accent-color` ((ddd), the accent over 255), `contrast` (u; `high_contrast`), `reduced-motion` (u). `org.gnome.desktop.interface`: `color-scheme` (s; `prefer-dark`, `prefer-light`), `font-name` (s; `font` and `font_size`, "Inter 11"), `enable-animations` (b; not `reduced_motion`), `cursor-theme` (s) and `cursor-size` (i) from `limen.toml`. `org.gnome.desktop.a11y.interface`: `high-contrast` (b).
+- Left out on purpose: `gtk-theme` and `icon-theme` (the configuration has no theme name, and a made-up `Adwaita-dark` would be a claim), `text-scaling-factor` (GTK multiplies `font-name`'s size by it, and `font_size` is already absolute, so 1 is right and is the default when absent), GNOME's named `accent-color` (a closed list of names; an arbitrary colour has no honest name).
+- `ReadAll` filters: no filter or an empty string select everything, a trailing `*` is a prefix, anything else is equal. `Read` of an unknown namespace or key is `org.freedesktop.portal.Error.NotFound`.
+- `victi-portals.conf` names victi alone for `Settings`: with `gtk` too, xdg-desktop-portal-gtk's gsettings would answer next to ours.
 
 ## Tests
 
-- Unit tests: formats, negotiation (offers, fixation, failed allocations, renegotiation), SPA pods read back, the chooser, restore data, settings, PNG, file names and URIs.
-- `tests/dbus.rs`: the interfaces on a private `dbus-daemon` (own address, no service directories, so nothing is activated) with a fake `Backend`: properties, choices, cursor modes, `Session.Close`, `Closed` when a stream ends, restore data across sessions, `Screenshot` and `PickColor`.
+- Unit tests: formats, negotiation (offers, fixation, failed allocations, renegotiation), SPA pods read back, the chooser, restore data, settings (the mapping, the store, the filters, the config directory), PNG, file names and URIs.
+- `tests/dbus.rs`: the interfaces on a private `dbus-daemon` (own address, no service directories, so nothing is activated) with a fake `Backend`: properties, choices, cursor modes, `Session.Close`, `Closed` when a stream ends, restore data across sessions, `Screenshot` and `PickColor`, and `Settings`: `ReadAll`, `Read` (and its errors), `SettingChanged` after the file is rewritten (and not after an invalid one), the cursor from `limen.toml`.
 - `tests/limen.rs` (with `LIMEN_BIN`): a private runtime directory with its own `dbus-daemon`, `pipewire` and `wireplumber` (its ALSA, Bluetooth, V4L2 and libcamera monitors off, so it opens no hardware), headless limen and stub clients. The Wayland side alone (a capture equals limen's screenshot); then a screen cast through the impl interface, frames pulled from the PipeWire node by a consumer in the test (one per change, none while nothing changes, increasing timestamps), the last frame compared with limen's screenshot; a window stream; on a GPU (`LIMEN_TEST_GPU=hardware`) a consumer that asks for dmabufs, which must get a fixated modifier from limen's list.
 - `tests/frontend.rs` (with `LIMEN_BIN`): the same with the real `/usr/lib/xdg-desktop-portal` on the private bus (our `victi.portal` and `victi-portals.conf`, the `victi-portal` binary): the application's calls on `org.freedesktop.portal.ScreenCast`, `OpenPipeWireRemote`, frames read through the restricted connection by the test's consumer and by `gst-launch-1.0 pipewiresrc`, both compared with limen's screenshot.
+- `tests/settings.rs`: the real `/usr/lib/xdg-desktop-portal` on a private bus with `victi.portal` and `victi-portals.conf`, this crate's service in the test process (no screen behind it): `org.freedesktop.portal.Settings.ReadOne org.freedesktop.appearance color-scheme` is 1 for a dark `victi.toml`, `ReadAll`, and after a rewrite the frontend forwards `SettingChanged` and `ReadOne` says 2, then 1 again.
+- `tests/toolkit.rs` (with `LIMEN_BIN`, `zenity`): headless limen, private PipeWire, the frontend and the `victi-portal` binary (`--config-dir`). zenity (GTK 4, libadwaita) comes up light without the portal and dark with it, goes light when `victi.toml` is rewritten to light and dark again; the window's brightness is measured on limen's screenshots, which are kept in `target/artifacts/settings-*.png`.
 
 Every test stops what it started and removes its directory.
 
@@ -125,7 +134,8 @@ Every test stops what it started and removes its directory.
 
 - The scene-based picker (above), and the source choice as a real user decision.
 - Metadata cursor mode.
-- `Settings` (theme) and `RemoteDesktop`.
+- `RemoteDesktop`.
+- A GTK 3 theme name (`gtk-theme`) and an icon theme: they need keys in `victi.toml` first.
 - dmabuf frames are checked for their negotiation, not their pixels: the test consumer does not import them.
 - Interactive screenshots (a region or window chooser) belong to the same picker.
 - Damage is whatever limen reports (the whole buffer today); finer damage passes through as soon as limen sends it.
