@@ -11,6 +11,7 @@ pub mod config;
 pub mod dbus;
 pub mod format;
 pub mod image;
+pub mod lock;
 pub mod negotiate;
 pub mod picker;
 pub mod pods;

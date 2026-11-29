@@ -9,7 +9,9 @@
 
 #![allow(dead_code)]
 
+pub mod frontend;
 pub mod limen;
+pub mod logind;
 pub mod portal;
 
 use std::{
@@ -162,6 +164,9 @@ pub fn private_env(command: &mut Command, dir: &Path, bus: &str) {
         .env("XDG_DATA_HOME", dir.join("data"))
         .env("XDG_CACHE_HOME", dir.join("cache"))
         .env("DBUS_SESSION_BUS_ADDRESS", bus)
+        // logind's LockedHint is looked for on the private bus, never on
+        // the system's.
+        .env("VICTI_PORTAL_LOGIND_BUS", bus)
         .env("GIO_USE_VFS", "local")
         .env("GVFS_DISABLE_FUSE", "1")
         .env("GVFS_REMOTE_VOLUME_MONITOR_IGNORE", "1")

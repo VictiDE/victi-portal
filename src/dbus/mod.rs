@@ -8,6 +8,7 @@
 //!
 //! `RemoteDesktop` (input injection) is not served yet.
 
+pub mod access;
 pub mod screencast;
 pub mod screenshot;
 pub mod session;
@@ -23,6 +24,7 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use crate::{
     backend::Backend,
     config::Config,
+    lock::{LockState, NeverLocked},
     picker::{Configured, Ui},
     restore::Remembered,
 };
@@ -74,6 +76,8 @@ pub struct CastSession {
 pub struct Services {
     pub backend: Arc<dyn Backend>,
     pub ui: Arc<dyn Ui>,
+    /// Whether the session is locked (no dialog then).
+    pub lock: Arc<dyn LockState>,
 }
 
 impl Services {
@@ -84,7 +88,11 @@ impl Services {
             config.source.as_deref(),
             config.access_answer().unwrap_or(false),
         ));
-        Self { backend, ui }
+        Self {
+            backend,
+            ui,
+            lock: Arc::new(NeverLocked),
+        }
     }
 }
 
@@ -92,6 +100,7 @@ impl Services {
 pub struct Portal {
     pub backend: Arc<dyn Backend>,
     pub ui: Arc<dyn Ui>,
+    pub lock: Arc<dyn LockState>,
     pub config: Config,
     pub sessions: Mutex<HashMap<OwnedObjectPath, CastSession>>,
     pub connection: OnceLock<zbus::Connection>,
@@ -102,10 +111,24 @@ impl Portal {
         Arc::new(Self {
             backend: services.backend,
             ui: services.ui,
+            lock: services.lock,
             config,
             sessions: Mutex::new(HashMap::new()),
             connection: OnceLock::new(),
         })
+    }
+
+    /// Whether a dialog must not be shown now: the session is locked and
+    /// the `Ui` would ask someone.
+    pub async fn locked(&self) -> bool {
+        if !self.ui.interactive() {
+            return false;
+        }
+        let locked = self.lock.locked().await;
+        if locked {
+            tracing::warn!("the session is locked: no dialog is shown, the request fails");
+        }
+        locked
     }
 
     /// Ends a session: stops its streams, removes its object, and if the
@@ -171,6 +194,7 @@ pub async fn serve_with(
             screenshot::Screenshot::new(Arc::clone(&portal)),
         )?
         .serve_at(OBJECT_PATH, settings)?
+        .serve_at(OBJECT_PATH, access::Access::new(Arc::clone(&portal)))?
         .build()
         .await?;
     conn.executor()

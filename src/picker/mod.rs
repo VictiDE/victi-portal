@@ -115,6 +115,12 @@ pub struct AccessAnswer {
 /// The questions the portal asks the user. Each answers `Ok(None)` (or a
 /// denial) when the user cancelled or the request was closed.
 pub trait Ui: Send + Sync + 'static {
+    /// Whether it asks a person (then it must not while the session is
+    /// locked).
+    fn interactive(&self) -> bool {
+        true
+    }
+
     fn choose_sources(
         &self,
         question: CastQuestion,
@@ -225,6 +231,10 @@ pub fn srgb([r, g, b, _]: [u8; 4]) -> [f64; 3] {
 }
 
 impl Ui for Configured {
+    fn interactive(&self) -> bool {
+        false
+    }
+
     fn choose_sources(
         &self,
         question: CastQuestion,
@@ -291,6 +301,10 @@ impl Unavailable {
 }
 
 impl Ui for Unavailable {
+    fn interactive(&self) -> bool {
+        false
+    }
+
     fn choose_sources(
         &self,
         _: CastQuestion,

@@ -199,6 +199,9 @@ fn applications_cast_through_xdg_desktop_portal() {
         .env("WAYLAND_DISPLAY", &limen.socket)
         .env("VICTI_PORTAL_LOG", "info")
         .env("VICTI_PORTAL_SCREENSHOT_DIR", &shots)
+        // The configured choice: no picker in this test (tests/picker.rs
+        // has the dialogs).
+        .env("VICTI_PORTAL_SOURCE", "output")
         .stdin(Stdio::null())
         .stderr(std::fs::File::create(dir.path().join("victi-portal.log")).unwrap());
     let portal = Process::spawn("victi-portal", &mut command);

@@ -63,6 +63,7 @@ impl Screenshot {
         cancel: Cancel,
     ) -> anyhow::Result<Option<RgbaImage>> {
         if interactive {
+            anyhow::ensure!(!self.portal.locked().await, "the session is locked");
             return self
                 .portal
                 .ui
@@ -143,7 +144,11 @@ impl Screenshot {
         tracing::info!(app_id, "PickColor");
         let request = RequestGuard::new(conn, &handle).await;
         let cancel = Cancel(Arc::clone(&request.cancelled));
-        let result = self.portal.ui.pick_color(app_id, cancel).await;
+        let result = if self.portal.locked().await {
+            Err(anyhow::anyhow!("the session is locked"))
+        } else {
+            self.portal.ui.pick_color(app_id, cancel).await
+        };
         let cancelled = request.is_cancelled();
         request.finish().await;
         match result {

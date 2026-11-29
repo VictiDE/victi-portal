@@ -37,6 +37,7 @@ fn services(backend: Arc<LimenBackend>, config: &Config) -> Services {
                 );
                 return Services {
                     ui: Arc::new(picker),
+                    lock: Arc::new(victi_portal::lock::Logind::from_env()),
                     ..configured
                 };
             }

@@ -219,6 +219,7 @@ impl ScreenCast {
                     persist_mode,
                     sources,
                 };
+                anyhow::ensure!(!self.portal.locked().await, "the session is locked");
                 let Some(answer) = self.portal.ui.choose_sources(question, cancel).await? else {
                     return Ok(None);
                 };
