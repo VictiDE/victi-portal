@@ -15,6 +15,7 @@ pub mod screencast;
 pub mod screenshot;
 pub mod session;
 pub mod settings;
+pub mod wallpaper;
 
 use std::{
     collections::HashMap,
@@ -291,6 +292,7 @@ pub async fn serve_with(
         .serve_at(OBJECT_PATH, settings)?
         .serve_at(OBJECT_PATH, access::Access::new(Arc::clone(&portal)))?
         .serve_at(OBJECT_PATH, inhibit::Inhibit::new(Arc::clone(&portal)))?
+        .serve_at(OBJECT_PATH, wallpaper::Wallpaper::new(Arc::clone(&portal)))?
         .serve_at(captures::PATH, captures::Captures::new(Arc::clone(&portal)))?
         .build()
         .await?;

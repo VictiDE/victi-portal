@@ -15,6 +15,8 @@
 //! access = "ask"
 //! # Run with "on" or "off" when capturing starts or stops ("" for nothing).
 //! indicator = "victi-shell msg bar capture"
+//! # Run with a picture's path and background|lockscreen|both.
+//! wallpaper = "victi-shell msg wallpaper set"
 //! ```
 //!
 //! With `source` set, screen casts, interactive screenshots and colour
@@ -22,7 +24,7 @@
 //!
 //! Environment: `VICTI_PORTAL_SOURCE`, `VICTI_PORTAL_SCREENSHOT_DIR`,
 //! `VICTI_PORTAL_MAX_FRAMERATE`, `VICTI_PORTAL_NO_DMABUF=1`,
-//! `VICTI_PORTAL_ACCESS`, `VICTI_PORTAL_INDICATOR`.
+//! `VICTI_PORTAL_ACCESS`, `VICTI_PORTAL_INDICATOR`, `VICTI_PORTAL_WALLPAPER`.
 //!
 //! The file sits in the shared settings directory of `victi-config` (the
 //! same one the Settings portal reads `victi.toml` and `limen.toml` from):
@@ -32,6 +34,10 @@
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+
+/// The wallpaper command when `portal.toml` names none: what the shell is
+/// asked to provide (`victi-shell msg wallpaper set PATH TARGET`).
+pub const DEFAULT_WALLPAPER: &str = "victi-shell msg wallpaper set";
 
 /// The indicator command when `portal.toml` names none: the shell's bar
 /// shows its capture mark (`victi-shell msg bar capture on|off`).
@@ -51,6 +57,10 @@ pub struct Config {
     /// captured; `""` runs nothing. [`Config::load`]'s default is
     /// `victi-shell msg bar capture` (the bar's capture mark).
     pub indicator: Option<String>,
+    /// Run with a picture's path and `background`, `lockscreen` or `both`
+    /// to set the wallpaper (the Wallpaper portal). Default
+    /// [`DEFAULT_WALLPAPER`].
+    pub wallpaper: Option<String>,
     /// The settings directory asked for (`--config-dir`); not a file key.
     #[serde(skip)]
     pub config_dir: Option<PathBuf>,
@@ -58,6 +68,10 @@ pub struct Config {
     /// memory only. [`Config::load`] sets `$XDG_STATE_HOME/victi/portal`.
     #[serde(skip)]
     pub state_dir: Option<PathBuf>,
+    /// Where wallpapers are copied; `None` is
+    /// `$XDG_DATA_HOME/victi/wallpapers`.
+    #[serde(skip)]
+    pub data_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -112,6 +126,9 @@ impl Config {
         if let Some(v) = var("VICTI_PORTAL_INDICATOR") {
             self.indicator = Some(v);
         }
+        if let Some(v) = var("VICTI_PORTAL_WALLPAPER") {
+            self.wallpaper = Some(v);
+        }
     }
 
     pub fn max_framerate(&self) -> u32 {
@@ -120,6 +137,13 @@ impl Config {
 
     pub fn dmabuf(&self) -> bool {
         self.dmabuf.unwrap_or(true)
+    }
+
+    /// The command that sets the wallpaper.
+    pub fn wallpaper_command(&self) -> String {
+        self.wallpaper
+            .clone()
+            .unwrap_or_else(|| DEFAULT_WALLPAPER.to_string())
     }
 
     /// The configured `Access` answer: `Some(true)` grant, `Some(false)`

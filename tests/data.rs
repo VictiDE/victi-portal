@@ -32,7 +32,8 @@ fn portal_file_names_the_service_and_its_interfaces() {
             "org.freedesktop.impl.portal.Inhibit",
             "org.freedesktop.impl.portal.ScreenCast",
             "org.freedesktop.impl.portal.Screenshot",
-            "org.freedesktop.impl.portal.Settings"
+            "org.freedesktop.impl.portal.Settings",
+            "org.freedesktop.impl.portal.Wallpaper"
         ]
     );
 }
@@ -53,6 +54,10 @@ fn portals_conf_routes_capture_and_settings_to_victi_and_the_rest_to_gtk() {
     // The frontend asks Access before a screenshot: ours, like the dialogs.
     assert_eq!(value(&conf, "org.freedesktop.impl.portal.Access"), "victi");
     assert_eq!(value(&conf, "org.freedesktop.impl.portal.Inhibit"), "victi");
+    assert_eq!(
+        value(&conf, "org.freedesktop.impl.portal.Wallpaper"),
+        "victi"
+    );
     // Alone: gtk's Settings would answer with gsettings and win or merge.
     assert_eq!(
         value(&conf, "org.freedesktop.impl.portal.Settings"),
