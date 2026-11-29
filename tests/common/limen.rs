@@ -226,6 +226,30 @@ impl Limen {
     }
 }
 
+impl Limen {
+    /// Stops the `i`th client started (its windows close).
+    pub fn stop_client(&mut self, i: usize) {
+        self.clients[i].stop();
+    }
+
+    /// Stops limen itself (a crash or a restart); its clients go with it.
+    pub fn stop(&mut self) {
+        self.clients.clear();
+        self.process.stop();
+    }
+
+    /// Live capture sessions per output and per window id, from `state`.
+    pub fn captures(&self) -> (u64, u64) {
+        let state = self.state();
+        let sum = |key: &str| {
+            state["capture"][key]
+                .as_object()
+                .map_or(0, |m| m.values().filter_map(|v| v.as_u64()).sum())
+        };
+        (sum("outputs"), sum("windows"))
+    }
+}
+
 impl Drop for Limen {
     fn drop(&mut self) {
         self.clients.clear();

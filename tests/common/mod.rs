@@ -11,6 +11,7 @@
 
 pub mod frontend;
 pub mod limen;
+pub mod lock;
 pub mod logind;
 pub mod portal;
 
