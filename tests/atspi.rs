@@ -220,18 +220,48 @@ fn the_consent_dialog_is_read_over_at_spi() {
     });
     limen.wait_layers("victi-portal", 1);
 
-    let nodes = atspi.tree_until("Share your screen", |n| {
+    let ready = |n: &[serde_json::Value]| {
         n.iter().any(|n| n["name"] == "Cancel") && n.iter().any(|n| n["name"] == "Windows")
-    });
+    };
+    // Read until the buttons stay where they are: an agent's press goes to
+    // where the button was when it was asked (scaena moves its hand there
+    // over 300 ms), so the dialog must be laid out for good first (its
+    // fonts load after its first frames).
+    let boxes = |n: &[serde_json::Value]| {
+        n.iter()
+            .filter(|n| n["role"] == "push button" || n["role"] == "button")
+            .map(|n| n["window"].clone())
+            .collect::<Vec<_>>()
+    };
+    let mut nodes = atspi.tree_until("Share your screen", ready);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        std::thread::sleep(Duration::from_millis(700));
+        let again = atspi.tree_until("Share your screen", ready);
+        let stable = boxes(&again) == boxes(&nodes);
+        if !stable {
+            println!(
+                "the buttons moved: {:?} -> {:?}",
+                boxes(&nodes),
+                boxes(&again)
+            );
+        }
+        nodes = again;
+        if stable || Instant::now() > deadline {
+            break;
+        }
+    }
     for n in &nodes {
         println!(
-            "{}{} «{}» {}",
+            "{}{} «{}» {} {}",
             "  ".repeat(n["depth"].as_u64().unwrap_or(0) as usize),
             n["role"].as_str().unwrap_or(""),
             n["name"].as_str().unwrap_or(""),
-            n["states"]
+            n["states"],
+            n["window"]
         );
     }
+    println!("pointer: {}", limen.state()["pointer"]);
     let log = || portal::tail(&dir.path().join("portal.log"), 40);
     assert!(!nodes.is_empty(), "the dialog is not on the bus\n{}", log());
     assert_eq!(nodes[0]["role"], "dialog", "{nodes:?}");
@@ -264,11 +294,34 @@ fn the_consent_dialog_is_read_over_at_spi() {
         assert!(!all.contains(hidden), "«{hidden}» was told: {all}");
     }
 
-    // Cancel, pressed through AT-SPI: the request is cancelled.
-    let out = atspi.client(&["Share your screen", "press", "Cancel"]);
-    println!("{}", String::from_utf8_lossy(&out.stdout));
-    let (code, _) = cast.join().unwrap();
-    assert_eq!(code, 1, "Cancel pressed over AT-SPI cancels");
+    // Cancel, pressed through AT-SPI: the request is cancelled. (A press
+    // the bridge does not answer in time is tried again; the dialog is
+    // ended with Escape if none works, so the test never hangs.)
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !cast.is_finished() && Instant::now() < deadline {
+        let out = atspi.client(&["Share your screen", "press", "Cancel"]);
+        println!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let pressed = Instant::now();
+        while !cast.is_finished() && pressed.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    if !cast.is_finished() {
+        limen.key(&[], 1);
+        let _ = cast.join();
+        panic!("Cancel pressed over AT-SPI did not cancel\n{}", log());
+    }
+    let (code, results) = cast.join().unwrap();
+    assert_eq!(
+        code,
+        1,
+        "Cancel pressed over AT-SPI cancels: {results:?}\n{}",
+        log()
+    );
     common::wait_for("the overlay to go", Duration::from_secs(20), || {
         limen.layers("victi-portal") == 0
     });
