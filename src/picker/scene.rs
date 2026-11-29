@@ -30,7 +30,8 @@ use std::{
 use anyhow::Context;
 use futures_channel::oneshot;
 use pleamar::embed::{
-    Event, Events, Host, IconOf, Instance, KeyState, Options, Scene, Sheet, Typed, View,
+    Accessible, AccessibleRole, Event, Events, Host, IconOf, Instance, KeyState, Options, Scene,
+    Sheet, Typed, View,
 };
 use victi_config::Appearance;
 use wayland_client::protocol::wl_surface::WlSurface;
@@ -283,6 +284,20 @@ impl Stage {
 
     fn events_fd(&self) -> i32 {
         self.events.as_raw_fd()
+    }
+
+    /// The dialog on the accessibility bus (AT-SPI): a dialog of the
+    /// portal's named `name`, for screen readers. Told at once (not lazily):
+    /// the dialogs are few and short, and a screen reader must find one the
+    /// moment it shows. What it tells is what the dialog shows (its texts,
+    /// buttons, tabs, cards and switches); the pictures are only drawn.
+    fn expose(&self, name: &str) {
+        self.instance.expose(Accessible {
+            name: name.to_string(),
+            role: AccessibleRole::Dialog,
+            lazy: false,
+            secret: Vec::new(),
+        });
     }
 
     /// The scene's events; an error if it stopped.
@@ -819,6 +834,7 @@ fn run_sources(
     }
     let mut next_refresh = Instant::now() + Duration::from_secs(1);
 
+    stage.expose(words.0);
     let mut keyboard = Keyboard::default();
     let mut arming = Arming::new();
     let outcome = loop {
@@ -1024,6 +1040,10 @@ fn run_select(
     let mut last_point = None;
 
     let slot_of = |layer: usize| placed.iter().position(|(_, l)| *l == layer);
+    stage.expose(match mode {
+        Mode::Area => "Select an area",
+        Mode::Point => "Pick a colour",
+    });
     // The first overlay has the keyboard: its scene's sheet hears the keys.
     let mut keyboard = Keyboard::default();
     let outcome = loop {
@@ -1272,6 +1292,11 @@ fn run_access(ctx: &Ctx, q: &AccessQuestion) -> anyhow::Result<Option<access::Ou
         size,
         scale,
     )?;
+    stage.expose(if q.title.is_empty() {
+        "Allow access"
+    } else {
+        &q.title
+    });
     let mut keyboard = Keyboard::default();
     let mut arming = Arming::new();
     let outcome = loop {
