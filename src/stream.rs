@@ -1,0 +1,1019 @@
+//! PipeWire streams: one producer stream per shared source.
+//!
+//! Each stream is a driver (`PW_STREAM_FLAG_DRIVER`): frames come when limen
+//! has a new one, not on a clock. The stream allocates its own buffers
+//! (`PW_STREAM_FLAG_ALLOC_BUFFERS`): dmabufs from GBM on the device the
+//! capture session names, or memfds. Each buffer is also a `wl_buffer` of
+//! the capture session, so limen copies the frame straight into the memory
+//! the consumer reads: no copy in this process.
+//!
+//! The loop of a stream: while it is streaming, dequeue a free buffer, ask
+//! limen to capture into it (the first frame comes at once, the next ones
+//! when the source changed), and on `ready` fill in the chunk, the header
+//! (presentation time, sequence) and damage metadata and queue it. The
+//! negotiation is `negotiate::Negotiator`; see there for how formats and
+//! modifiers are agreed on.
+//!
+//! PipeWire objects live on their own thread with its main loop. Other
+//! threads talk to it through a `pipewire::channel`.
+
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    os::fd::{AsRawFd, OwnedFd},
+    rc::Rc,
+    sync::{Arc, Condvar, Mutex, mpsc},
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+use anyhow::Context;
+use futures_channel::oneshot;
+use libspa_sys as spa_sys;
+use pipewire::{
+    self as pw,
+    context::ContextRc,
+    core::CoreRc,
+    main_loop::MainLoopRc,
+    properties::properties,
+    spa::utils::Direction,
+    stream::{Stream, StreamFlags, StreamListener, StreamRc, StreamState},
+};
+use pipewire_sys as pw_sys;
+
+use crate::{
+    alloc::{Allocated, DmabufAllocator},
+    capture::{
+        BufferMemory, BufferSpec, CaptureClient, FailReason, FrameInfo, FrameResult, SessionEvent,
+        SessionId, memfd,
+    },
+    negotiate::{Constraints, Negotiator, Step, dmabuf_plan, shm_plan},
+    pods,
+    source::SourceInfo,
+};
+
+/// What `Start` reports for a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamStarted {
+    pub node_id: u32,
+    pub size: (u32, u32),
+}
+
+/// Settings every stream shares.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamSettings {
+    pub max_fps: u32,
+    /// Offer dmabufs where the compositor and GBM can.
+    pub dmabuf: bool,
+}
+
+/// Asks for a stream of `source`.
+pub struct StreamRequest {
+    pub source: SourceInfo,
+    pub paint_cursors: bool,
+    /// Answered once the stream has a node id (or failed).
+    pub started: oneshot::Sender<Result<StreamStarted, String>>,
+    /// Called when the stream ends without being asked to (the source went
+    /// away, PipeWire failed).
+    pub closed: Box<dyn FnOnce() + Send>,
+}
+
+enum Command {
+    Start(u64, StreamRequest),
+    Stop(u64),
+    Session {
+        stream: u64,
+        event: SessionEvent,
+    },
+    Frame {
+        stream: u64,
+        buffer: u64,
+        result: FrameResult,
+    },
+    Kick,
+    Quit,
+}
+
+struct ThreadGuard {
+    tx: pw::channel::Sender<Command>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for ThreadGuard {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Command::Quit);
+        if let Some(t) = self.thread.lock().unwrap().take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// The PipeWire side; cheap to clone.
+#[derive(Clone)]
+pub struct PipeWire {
+    tx: pw::channel::Sender<Command>,
+    next: Arc<std::sync::atomic::AtomicU64>,
+    _guard: Arc<ThreadGuard>,
+}
+
+impl std::fmt::Debug for PipeWire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PipeWire")
+    }
+}
+
+impl PipeWire {
+    /// Connects to the PipeWire daemon (`PIPEWIRE_REMOTE`, else the
+    /// default socket in `PIPEWIRE_RUNTIME_DIR` or `XDG_RUNTIME_DIR`).
+    pub fn start(capture: CaptureClient, settings: StreamSettings) -> anyhow::Result<Self> {
+        let (tx, rx) = pw::channel::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let thread_tx = tx.clone();
+        let thread = std::thread::Builder::new()
+            .name("pipewire".into())
+            .spawn(move || run(rx, thread_tx, capture, settings, ready_tx))?;
+        ready_rx
+            .recv()
+            .context("the PipeWire thread died while starting")?
+            .map_err(|e| anyhow::anyhow!("connecting to PipeWire: {e}"))?;
+        Ok(Self {
+            tx: tx.clone(),
+            next: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            _guard: Arc::new(ThreadGuard {
+                tx,
+                thread: Mutex::new(Some(thread)),
+            }),
+        })
+    }
+
+    /// Starts a stream; returns its id for [`Self::stop_stream`].
+    pub fn start_stream(&self, request: StreamRequest) -> u64 {
+        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.tx.send(Command::Start(id, request));
+        id
+    }
+
+    pub fn stop_stream(&self, id: u64) {
+        let _ = self.tx.send(Command::Stop(id));
+    }
+}
+
+/// Wakes the PipeWire loop at a time: frame pacing and retries.
+struct Ticker {
+    shared: Arc<(Mutex<(Option<Instant>, bool)>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Ticker {
+    fn new(tx: pw::channel::Sender<Command>) -> Self {
+        let shared = Arc::new((Mutex::new((None::<Instant>, false)), Condvar::new()));
+        let s = Arc::clone(&shared);
+        let thread = std::thread::spawn(move || {
+            let (lock, cvar) = &*s;
+            let mut guard = lock.lock().unwrap();
+            loop {
+                if guard.1 {
+                    return;
+                }
+                match guard.0 {
+                    None => guard = cvar.wait(guard).unwrap(),
+                    Some(at) => {
+                        let now = Instant::now();
+                        if at <= now {
+                            guard.0 = None;
+                            let _ = tx.send(Command::Kick);
+                        } else {
+                            guard = cvar.wait_timeout(guard, at - now).unwrap().0;
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            shared,
+            thread: Some(thread),
+        }
+    }
+
+    fn at(&self, when: Instant) {
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock.lock().unwrap();
+        if guard.0.is_none_or(|t| when < t) {
+            guard.0 = Some(when);
+            cvar.notify_one();
+        }
+    }
+}
+
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        lock.lock().unwrap().1 = true;
+        cvar.notify_one();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// One PipeWire buffer, which is also a `wl_buffer` of the session.
+struct Slot {
+    _fds: Vec<OwnedFd>,
+    _bo: Option<Allocated>,
+}
+
+struct StreamData {
+    session: SessionId,
+    source: SourceInfo,
+    negotiator: Option<Negotiator>,
+    allocator: Option<Rc<DmabufAllocator>>,
+    step: Option<Step>,
+    slots: HashMap<u64, Slot>,
+    next_slot: u64,
+    /// The buffer limen is copying into.
+    in_flight: Option<(u64, *mut pw_sys::pw_buffer)>,
+    streaming: bool,
+    seq: u64,
+    last_frame: Option<Instant>,
+    started: Option<oneshot::Sender<Result<StreamStarted, String>>>,
+    closed: Option<Box<dyn FnOnce() + Send>>,
+}
+
+type UserData = (Rc<Ctx>, u64);
+
+struct Entry {
+    data: RefCell<StreamData>,
+    stream: RefCell<Option<StreamRc>>,
+    listener: RefCell<Option<StreamListener<UserData>>>,
+}
+
+struct Ctx {
+    core: CoreRc,
+    capture: CaptureClient,
+    tx: pw::channel::Sender<Command>,
+    ticker: Ticker,
+    settings: StreamSettings,
+    allocators: RefCell<HashMap<u64, Option<Rc<DmabufAllocator>>>>,
+    streams: RefCell<HashMap<u64, Rc<Entry>>>,
+}
+
+fn run(
+    rx: pw::channel::Receiver<Command>,
+    tx: pw::channel::Sender<Command>,
+    capture: CaptureClient,
+    settings: StreamSettings,
+    ready: mpsc::Sender<Result<(), String>>,
+) {
+    pw::init();
+    let started = (|| -> Result<(MainLoopRc, ContextRc, CoreRc), pw::Error> {
+        let mainloop = MainLoopRc::new(None)?;
+        let context = ContextRc::new(&mainloop, None)?;
+        let core = context.connect_rc(None)?;
+        Ok((mainloop, context, core))
+    })();
+    let (mainloop, _context, core) = match started {
+        Ok(parts) => parts,
+        Err(err) => {
+            let _ = ready.send(Err(err.to_string()));
+            return;
+        }
+    };
+    let ml = mainloop.downgrade();
+    let _core_listener = core
+        .add_listener_local()
+        .error(move |id, seq, res, message| {
+            tracing::error!(id, seq, res, "PipeWire error: {message}");
+            if id == pw::core::PW_ID_CORE
+                && res == -libc::EPIPE
+                && let Some(ml) = ml.upgrade()
+            {
+                ml.quit();
+            }
+        })
+        .register();
+    let ctx = Rc::new(Ctx {
+        core,
+        capture,
+        tx: tx.clone(),
+        ticker: Ticker::new(tx),
+        settings,
+        allocators: RefCell::new(HashMap::new()),
+        streams: RefCell::new(HashMap::new()),
+    });
+    let _ = ready.send(Ok(()));
+    let ml = mainloop.downgrade();
+    let handler = Rc::clone(&ctx);
+    let _attached = rx.attach(mainloop.loop_(), move |command| {
+        if matches!(command, Command::Quit) {
+            if let Some(ml) = ml.upgrade() {
+                ml.quit();
+            }
+            return;
+        }
+        handler.handle(command);
+    });
+    mainloop.run();
+    let ids: Vec<u64> = ctx.streams.borrow().keys().copied().collect();
+    for id in ids {
+        ctx.close(id, true);
+    }
+}
+
+impl Ctx {
+    fn entry(&self, id: u64) -> Option<Rc<Entry>> {
+        self.streams.borrow().get(&id).cloned()
+    }
+
+    fn handle(self: &Rc<Self>, command: Command) {
+        match command {
+            Command::Quit => {}
+            Command::Start(id, request) => {
+                let tx = self.tx.clone();
+                let session = self.capture.open_session(
+                    &request.source,
+                    request.paint_cursors,
+                    move |event| {
+                        let _ = tx.send(Command::Session { stream: id, event });
+                    },
+                );
+                let entry = Entry {
+                    data: RefCell::new(StreamData {
+                        session,
+                        source: request.source,
+                        negotiator: None,
+                        allocator: None,
+                        step: None,
+                        slots: HashMap::new(),
+                        next_slot: 1,
+                        in_flight: None,
+                        streaming: false,
+                        seq: 0,
+                        last_frame: None,
+                        started: Some(request.started),
+                        closed: Some(request.closed),
+                    }),
+                    stream: RefCell::new(None),
+                    listener: RefCell::new(None),
+                };
+                self.streams.borrow_mut().insert(id, Rc::new(entry));
+            }
+            Command::Stop(id) => self.close(id, false),
+            Command::Session {
+                stream,
+                event: SessionEvent::Stopped,
+            } => {
+                tracing::info!(stream, "the capture session stopped");
+                self.close(stream, true);
+            }
+            Command::Session {
+                stream,
+                event: SessionEvent::Constraints(constraints),
+            } => self.constraints(stream, constraints),
+            Command::Frame {
+                stream,
+                buffer,
+                result,
+            } => self.frame(stream, buffer, result),
+            Command::Kick => {
+                let ids: Vec<u64> = self.streams.borrow().keys().copied().collect();
+                for id in ids {
+                    self.kick(id);
+                }
+            }
+        }
+    }
+
+    fn allocator(&self, dev: u64) -> Option<Rc<DmabufAllocator>> {
+        self.allocators
+            .borrow_mut()
+            .entry(dev)
+            .or_insert_with(|| match DmabufAllocator::open(dev) {
+                Ok(a) => {
+                    tracing::info!(path = %a.path.display(), "allocating dmabufs with GBM");
+                    Some(Rc::new(a))
+                }
+                Err(err) => {
+                    tracing::warn!("no dmabufs, shared memory only: {err:#}");
+                    None
+                }
+            })
+            .clone()
+    }
+
+    fn constraints(self: &Rc<Self>, id: u64, constraints: Constraints) {
+        let Some(entry) = self.entry(id) else {
+            return;
+        };
+        if entry.stream.borrow().is_none() {
+            if let Err(err) = self.create_stream(id, &entry, constraints) {
+                tracing::error!("creating a PipeWire stream: {err:#}");
+                self.close(id, true);
+            }
+            return;
+        }
+        let changed = {
+            let mut d = entry.data.borrow_mut();
+            let allocator = if self.settings.dmabuf {
+                constraints.dmabuf_device.and_then(|dev| self.allocator(dev))
+            } else {
+                None
+            };
+            d.allocator = allocator;
+            match d.negotiator.as_mut() {
+                Some(n) => n.set_constraints(constraints),
+                None => false,
+            }
+        };
+        if changed {
+            tracing::info!(stream = id, "new buffer constraints: renegotiating");
+            self.announce_formats(&entry);
+        }
+    }
+
+    fn create_stream(
+        self: &Rc<Self>,
+        id: u64,
+        entry: &Rc<Entry>,
+        constraints: Constraints,
+    ) -> anyhow::Result<()> {
+        let allocator = if self.settings.dmabuf {
+            constraints.dmabuf_device.and_then(|dev| self.allocator(dev))
+        } else {
+            None
+        };
+        let negotiator = Negotiator::new(constraints, allocator.is_some());
+        let description = entry.data.borrow().source.describe();
+        let stream = StreamRc::new(
+            self.core.clone(),
+            "victi-portal",
+            properties! {
+                *pw::keys::MEDIA_CLASS => "Video/Source",
+                *pw::keys::MEDIA_TYPE => "Video",
+                *pw::keys::MEDIA_CATEGORY => "Capture",
+                *pw::keys::MEDIA_ROLE => "Screen",
+                *pw::keys::NODE_NAME => "victi-portal",
+                *pw::keys::NODE_DESCRIPTION => description.as_str(),
+            },
+        )
+        .context("creating the stream")?;
+        let listener = stream
+            .add_local_listener_with_user_data((Rc::clone(self), id))
+            .state_changed(|stream, (ctx, id), _old, new| ctx.state_changed(*id, stream, new))
+            .param_changed(|stream, (ctx, id), param, pod| {
+                ctx.param_changed(*id, stream, param, pod)
+            })
+            .add_buffer(|_, (ctx, id), buffer| ctx.add_buffer(*id, buffer))
+            .remove_buffer(|_, (ctx, id), buffer| ctx.remove_buffer(*id, buffer))
+            .process(|_, (ctx, id)| ctx.kick(*id))
+            .register()
+            .context("registering the stream listener")?;
+        let offers = negotiator.offers();
+        let size = negotiator.size();
+        {
+            let mut d = entry.data.borrow_mut();
+            d.negotiator = Some(negotiator);
+            d.allocator = allocator;
+        }
+        let bytes: Vec<Vec<u8>> = offers
+            .iter()
+            .map(|o| pods::enum_format(o, size, self.settings.max_fps))
+            .collect();
+        let mut params: Vec<&libspa::pod::Pod> = bytes.iter().map(|b| pods::as_pod(b)).collect();
+        tracing::info!(stream = id, ?offers, ?size, "offering formats");
+        *entry.listener.borrow_mut() = Some(listener);
+        *entry.stream.borrow_mut() = Some(stream.clone());
+        stream
+            .connect(
+                Direction::Output,
+                None,
+                StreamFlags::DRIVER | StreamFlags::ALLOC_BUFFERS,
+                &mut params,
+            )
+            .context("connecting the stream")?;
+        Ok(())
+    }
+
+    /// Offers the negotiator's formats (again).
+    fn announce_formats(&self, entry: &Entry) {
+        let (offers, size) = {
+            let d = entry.data.borrow();
+            let Some(n) = d.negotiator.as_ref() else {
+                return;
+            };
+            (n.offers(), n.size())
+        };
+        let bytes: Vec<Vec<u8>> = offers
+            .iter()
+            .map(|o| pods::enum_format(o, size, self.settings.max_fps))
+            .collect();
+        let mut params: Vec<&libspa::pod::Pod> = bytes.iter().map(|b| pods::as_pod(b)).collect();
+        let stream = entry.stream.borrow().clone();
+        if let Some(stream) = stream
+            && let Err(err) = stream.update_params(&mut params)
+        {
+            tracing::error!("updating the stream's formats: {err}");
+        }
+    }
+
+    fn state_changed(&self, id: u64, stream: &Stream, new: StreamState) {
+        let Some(entry) = self.entry(id) else {
+            return;
+        };
+        tracing::debug!(stream = id, ?new, "stream state");
+        match new {
+            StreamState::Paused => {
+                let mut d = entry.data.borrow_mut();
+                d.streaming = false;
+                if let Some(started) = d.started.take() {
+                    let size = d.negotiator.as_ref().map(|n| n.size()).unwrap_or_default();
+                    let node_id = stream.node_id();
+                    tracing::info!(stream = id, node_id, "stream ready");
+                    let _ = started.send(Ok(StreamStarted { node_id, size }));
+                }
+            }
+            StreamState::Streaming => {
+                entry.data.borrow_mut().streaming = true;
+                self.kick(id);
+            }
+            StreamState::Error(message) => {
+                tracing::error!(stream = id, "stream error: {message}");
+                let started = entry.data.borrow_mut().started.take();
+                if let Some(started) = started {
+                    let _ = started.send(Err(message));
+                }
+                let _ = self.tx.send(Command::Stop(id));
+                // Tell the session; `Stop` does not.
+                if let Some(closed) = entry.data.borrow_mut().closed.take() {
+                    closed();
+                }
+            }
+            StreamState::Unconnected | StreamState::Connecting => {
+                entry.data.borrow_mut().streaming = false;
+            }
+        }
+    }
+
+    fn param_changed(&self, id: u64, stream: &Stream, param: u32, pod: Option<&libspa::pod::Pod>) {
+        if param != spa_sys::SPA_PARAM_Format {
+            return;
+        }
+        let Some(entry) = self.entry(id) else {
+            return;
+        };
+        let Some(pod) = pod else {
+            entry.data.borrow_mut().step = None;
+            return;
+        };
+        let chosen = match pods::parse_format(pod) {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::warn!(stream = id, "cannot read the format: {err}");
+                return;
+            }
+        };
+        tracing::info!(stream = id, ?chosen, "the consumer picked a format");
+        let (step, size) = {
+            let mut d = entry.data.borrow_mut();
+            let allocator = d.allocator.clone();
+            let Some(n) = d.negotiator.as_mut() else {
+                return;
+            };
+            let mut test = |f, s, m: &[u64]| allocator.as_ref()?.test_allocate(f, s, m);
+            let step = n.choose(&chosen, &mut test);
+            let size = n.size();
+            (step, size)
+        };
+        tracing::info!(stream = id, ?step, "negotiation");
+        let plan = match step {
+            Step::Renegotiate => return self.announce_formats(&entry),
+            Step::Fail(message) => {
+                tracing::warn!(stream = id, "{message}; offering again");
+                return self.announce_formats(&entry);
+            }
+            Step::Shm(format) => shm_plan(format, size),
+            Step::Dmabuf(format, modifier) => {
+                let planes = entry
+                    .data
+                    .borrow()
+                    .allocator
+                    .as_ref()
+                    .and_then(|a| a.plane_count(format, size, modifier));
+                match planes {
+                    Some(planes) => dmabuf_plan(planes),
+                    None => {
+                        if let Some(n) = entry.data.borrow_mut().negotiator.as_mut() {
+                            n.allocation_failed(format, modifier);
+                        }
+                        return self.announce_formats(&entry);
+                    }
+                }
+            }
+        };
+        entry.data.borrow_mut().step = Some(step);
+        let mut bytes = vec![pods::buffers(&plan)];
+        bytes.extend(pods::metas());
+        let mut params: Vec<&libspa::pod::Pod> = bytes.iter().map(|b| pods::as_pod(b)).collect();
+        if let Err(err) = stream.update_params(&mut params) {
+            tracing::error!("setting the buffer params: {err}");
+        }
+    }
+
+    fn add_buffer(&self, id: u64, buffer: *mut pw_sys::pw_buffer) {
+        let Some(entry) = self.entry(id) else {
+            return;
+        };
+        let mut renegotiate = false;
+        {
+            let mut d = entry.data.borrow_mut();
+            let Some(step) = d.step.clone() else {
+                return;
+            };
+            let size = d.negotiator.as_ref().map(|n| n.size()).unwrap_or_default();
+            let slot_id = d.next_slot;
+            d.next_slot += 1;
+            // SAFETY: PipeWire hands a valid buffer with `n_datas` datas for
+            // the duration of the callback; we fill them in as the producer.
+            let spa = unsafe { &mut *(*buffer).buffer };
+            let datas = unsafe { std::slice::from_raw_parts_mut(spa.datas, spa.n_datas as usize) };
+            let result: anyhow::Result<(Slot, BufferSpec)> = (|| match step {
+                Step::Shm(format) => {
+                    let plan = shm_plan(format, size);
+                    let fd = memfd(u64::from(plan.size))?;
+                    let data = &mut datas[0];
+                    data.type_ = spa_sys::SPA_DATA_MemFd;
+                    data.flags = spa_sys::SPA_DATA_FLAG_READWRITE;
+                    data.fd = fd.as_raw_fd() as i64;
+                    data.mapoffset = 0;
+                    data.maxsize = plan.size;
+                    data.data = std::ptr::null_mut();
+                    // SAFETY: the chunk belongs to the data.
+                    let chunk = unsafe { &mut *data.chunk };
+                    chunk.offset = 0;
+                    chunk.size = plan.size;
+                    chunk.stride = plan.stride as i32;
+                    let spec = BufferSpec {
+                        size,
+                        format,
+                        memory: BufferMemory::Shm {
+                            fd: fd.try_clone()?,
+                            offset: 0,
+                            stride: plan.stride,
+                            pool_size: plan.size,
+                        },
+                    };
+                    Ok((
+                        Slot {
+                            _fds: vec![fd],
+                            _bo: None,
+                        },
+                        spec,
+                    ))
+                }
+                Step::Dmabuf(format, modifier) => {
+                    let allocator = d.allocator.clone().context("no allocator")?;
+                    let allocated = allocator.allocate(format, size, &[modifier])?;
+                    anyhow::ensure!(
+                        allocated.planes.len() <= datas.len(),
+                        "{} planes but {} datas",
+                        allocated.planes.len(),
+                        datas.len()
+                    );
+                    let mut planes = Vec::new();
+                    for (plane, data) in allocated.planes.iter().zip(datas.iter_mut()) {
+                        data.type_ = spa_sys::SPA_DATA_DmaBuf;
+                        data.flags = spa_sys::SPA_DATA_FLAG_READABLE;
+                        data.fd = plane.fd.as_raw_fd() as i64;
+                        data.mapoffset = 0;
+                        data.maxsize = plane.stride * size.1 + plane.offset;
+                        data.data = std::ptr::null_mut();
+                        // SAFETY: the chunk belongs to the data.
+                        let chunk = unsafe { &mut *data.chunk };
+                        chunk.offset = plane.offset;
+                        chunk.size = plane.stride * size.1;
+                        chunk.stride = plane.stride as i32;
+                        planes.push(crate::capture::Plane {
+                            fd: plane.fd.try_clone()?,
+                            offset: plane.offset,
+                            stride: plane.stride,
+                        });
+                    }
+                    let spec = BufferSpec {
+                        size,
+                        format,
+                        memory: BufferMemory::Dmabuf {
+                            modifier: allocated.modifier,
+                            planes,
+                        },
+                    };
+                    Ok((
+                        Slot {
+                            _fds: Vec::new(),
+                            _bo: Some(allocated),
+                        },
+                        spec,
+                    ))
+                }
+                Step::Renegotiate | Step::Fail(_) => anyhow::bail!("no format agreed"),
+            })();
+            match result {
+                Ok((slot, spec)) => {
+                    // SAFETY: as above.
+                    unsafe { (*buffer).user_data = slot_id as usize as *mut _ };
+                    self.capture.add_buffer(d.session, slot_id, spec);
+                    d.slots.insert(slot_id, slot);
+                }
+                Err(err) => {
+                    tracing::warn!(stream = id, "cannot allocate a buffer: {err:#}");
+                    // SAFETY: as above.
+                    unsafe { (*buffer).user_data = std::ptr::null_mut() };
+                    if let Some(Step::Dmabuf(format, modifier)) = d.step.clone()
+                        && let Some(n) = d.negotiator.as_mut()
+                    {
+                        n.allocation_failed(format, modifier);
+                        renegotiate = true;
+                    }
+                }
+            }
+        }
+        if renegotiate {
+            self.announce_formats(&entry);
+        }
+    }
+
+    fn remove_buffer(&self, id: u64, buffer: *mut pw_sys::pw_buffer) {
+        let Some(entry) = self.entry(id) else {
+            return;
+        };
+        // SAFETY: the buffer is valid during the callback.
+        let slot_id = unsafe { (*buffer).user_data } as usize as u64;
+        let mut d = entry.data.borrow_mut();
+        if slot_id != 0 {
+            self.capture.remove_buffer(d.session, slot_id);
+            d.slots.remove(&slot_id);
+        }
+        if d.in_flight.is_some_and(|(s, _)| s == slot_id) {
+            d.in_flight = None;
+        }
+    }
+
+    /// Starts the next capture if the stream wants one and can take it.
+    fn kick(&self, id: u64) {
+        let Some(entry) = self.entry(id) else {
+            return;
+        };
+        let session = {
+            let d = entry.data.borrow();
+            if !d.streaming || d.in_flight.is_some() || d.step.is_none() || d.slots.is_empty() {
+                return;
+            }
+            let interval = Duration::from_secs_f64(1.0 / f64::from(self.settings.max_fps));
+            if let Some(last) = d.last_frame {
+                let next = last + interval;
+                if Instant::now() < next {
+                    self.ticker.at(next);
+                    return;
+                }
+            }
+            d.session
+        };
+        let Some(stream) = entry.stream.borrow().clone() else {
+            return;
+        };
+        // SAFETY: the stream is connected; a dequeued buffer stays ours
+        // until queued again.
+        let raw = unsafe { stream.dequeue_raw_buffer() };
+        if raw.is_null() {
+            self.ticker.at(Instant::now() + Duration::from_millis(4));
+            return;
+        }
+        // SAFETY: as above.
+        let slot_id = unsafe { (*raw).user_data } as usize as u64;
+        if slot_id == 0 {
+            // A buffer we could not allocate: hand it back empty.
+            unsafe { mark_corrupted(raw) };
+            unsafe { stream.queue_raw_buffer(raw) };
+            return;
+        }
+        entry.data.borrow_mut().in_flight = Some((slot_id, raw));
+        let tx = self.tx.clone();
+        self.capture.capture(session, slot_id, move |result| {
+            let _ = tx.send(Command::Frame {
+                stream: id,
+                buffer: slot_id,
+                result,
+            });
+        });
+    }
+
+    fn frame(&self, id: u64, slot_id: u64, result: FrameResult) {
+        let Some(entry) = self.entry(id) else {
+            return;
+        };
+        let raw = {
+            let mut d = entry.data.borrow_mut();
+            match d.in_flight {
+                Some((s, raw)) if s == slot_id => {
+                    d.in_flight = None;
+                    raw
+                }
+                // The buffer was removed meanwhile.
+                _ => return,
+            }
+        };
+        let Some(stream) = entry.stream.borrow().clone() else {
+            return;
+        };
+        let mut retry = None;
+        match result {
+            FrameResult::Ready(info) => {
+                let mut d = entry.data.borrow_mut();
+                d.seq += 1;
+                let size = d.negotiator.as_ref().map(|n| n.size()).unwrap_or_default();
+                // SAFETY: the buffer was dequeued by us and is not queued.
+                unsafe { fill(raw, &info, d.seq, size) };
+                d.last_frame = Some(Instant::now());
+            }
+            FrameResult::Failed(reason) => {
+                tracing::debug!(stream = id, ?reason, "capture failed");
+                // SAFETY: as above.
+                unsafe { mark_corrupted(raw) };
+                match reason {
+                    FailReason::Stopped => {
+                        unsafe { stream.queue_raw_buffer(raw) };
+                        let _ = self.tx.send(Command::Session {
+                            stream: id,
+                            event: SessionEvent::Stopped,
+                        });
+                        return;
+                    }
+                    FailReason::BufferRejected => {
+                        let mut renegotiate = false;
+                        {
+                            let mut d = entry.data.borrow_mut();
+                            if let Some(Step::Dmabuf(format, modifier)) = d.step.clone()
+                                && let Some(n) = d.negotiator.as_mut()
+                            {
+                                tracing::warn!(
+                                    stream = id,
+                                    modifier = format_args!("{modifier:#x}"),
+                                    "limen rejected the dmabuf; falling back"
+                                );
+                                n.allocation_failed(format, modifier);
+                                renegotiate = true;
+                            }
+                        }
+                        unsafe { stream.queue_raw_buffer(raw) };
+                        if renegotiate {
+                            self.announce_formats(&entry);
+                        }
+                        return;
+                    }
+                    // New constraints follow; they renegotiate.
+                    FailReason::BufferConstraints => {}
+                    FailReason::Unknown => {
+                        retry = Some(Instant::now() + Duration::from_millis(16));
+                    }
+                }
+            }
+        }
+        // SAFETY: the buffer is ours and goes back to the stream once.
+        unsafe { stream.queue_raw_buffer(raw) };
+        match retry {
+            Some(at) => self.ticker.at(at),
+            None => self.kick(id),
+        }
+    }
+
+    fn close(&self, id: u64, notify: bool) {
+        let Some(entry) = self.streams.borrow_mut().remove(&id) else {
+            return;
+        };
+        let (session, started, closed) = {
+            let mut d = entry.data.borrow_mut();
+            (d.session, d.started.take(), d.closed.take())
+        };
+        self.capture.close_session(session);
+        if let Some(stream) = entry.stream.borrow_mut().take() {
+            let _ = stream.disconnect();
+        }
+        entry.listener.borrow_mut().take();
+        if let Some(started) = started {
+            let _ = started.send(Err("the stream stopped before it started".into()));
+        }
+        if notify && let Some(closed) = closed {
+            closed();
+        }
+        tracing::info!(stream = id, "stream closed");
+    }
+}
+
+/// Finds a meta of `type_` with at least `size` bytes.
+unsafe fn find_meta(buffer: *mut spa_sys::spa_buffer, type_: u32, size: usize) -> *mut u8 {
+    // SAFETY: the caller passes a valid buffer.
+    let b = unsafe { &*buffer };
+    for i in 0..b.n_metas as usize {
+        // SAFETY: `metas` has `n_metas` entries.
+        let meta = unsafe { &*b.metas.add(i) };
+        if meta.type_ == type_ && meta.size as usize >= size {
+            return meta.data.cast();
+        }
+    }
+    std::ptr::null_mut()
+}
+
+unsafe fn mark_corrupted(raw: *mut pw_sys::pw_buffer) {
+    // SAFETY: the caller owns a dequeued buffer.
+    let spa = unsafe { &mut *(*raw).buffer };
+    for i in 0..spa.n_datas as usize {
+        let data = unsafe { &mut *spa.datas.add(i) };
+        if !data.chunk.is_null() {
+            let chunk = unsafe { &mut *data.chunk };
+            chunk.size = 0;
+            chunk.flags = spa_sys::SPA_CHUNK_FLAG_CORRUPTED as i32;
+        }
+    }
+    let header = unsafe {
+        find_meta(
+            spa,
+            spa_sys::SPA_META_Header,
+            std::mem::size_of::<spa_sys::spa_meta_header>(),
+        )
+    } as *mut spa_sys::spa_meta_header;
+    if !header.is_null() {
+        unsafe { (*header).flags = spa_sys::SPA_META_HEADER_FLAG_CORRUPTED };
+    }
+}
+
+/// Fills in a captured buffer before it is queued.
+unsafe fn fill(raw: *mut pw_sys::pw_buffer, info: &FrameInfo, seq: u64, size: (u32, u32)) {
+    // SAFETY: the caller owns a dequeued buffer.
+    let spa = unsafe { &mut *(*raw).buffer };
+    for i in 0..spa.n_datas as usize {
+        let data = unsafe { &mut *spa.datas.add(i) };
+        if data.chunk.is_null() {
+            continue;
+        }
+        let chunk = unsafe { &mut *data.chunk };
+        chunk.flags = 0;
+        chunk.size = (chunk.stride.max(0) as u32) * size.1;
+    }
+    let header = unsafe {
+        find_meta(
+            spa,
+            spa_sys::SPA_META_Header,
+            std::mem::size_of::<spa_sys::spa_meta_header>(),
+        )
+    } as *mut spa_sys::spa_meta_header;
+    if !header.is_null() {
+        let pts = info.presentation_ns.unwrap_or_else(monotonic_ns);
+        unsafe {
+            (*header).flags = 0;
+            (*header).offset = 0;
+            (*header).pts = pts as i64;
+            (*header).dts_offset = 0;
+            (*header).seq = seq;
+        }
+    }
+    let region = std::mem::size_of::<spa_sys::spa_meta_region>();
+    let damage = unsafe { find_meta(spa, spa_sys::SPA_META_VideoDamage, region) };
+    if !damage.is_null() {
+        // How many regions fit.
+        let capacity = {
+            let b = &*spa;
+            (0..b.n_metas as usize)
+                .map(|i| unsafe { &*b.metas.add(i) })
+                .find(|m| m.type_ == spa_sys::SPA_META_VideoDamage)
+                .map(|m| m.size as usize / region)
+                .unwrap_or(0)
+        };
+        let regions = damage as *mut spa_sys::spa_meta_region;
+        let full = [[0, 0, size.0 as i32, size.1 as i32]];
+        let rects: &[[i32; 4]] = if info.damage.is_empty() || info.damage.len() >= capacity {
+            &full
+        } else {
+            &info.damage
+        };
+        for (i, r) in rects.iter().enumerate().take(capacity) {
+            unsafe {
+                (*regions.add(i)).region = spa_sys::spa_region {
+                    position: spa_sys::spa_point { x: r[0], y: r[1] },
+                    size: spa_sys::spa_rectangle {
+                        width: r[2].max(0) as u32,
+                        height: r[3].max(0) as u32,
+                    },
+                };
+            }
+        }
+        if rects.len() < capacity {
+            // An empty region ends the list.
+            unsafe {
+                (*regions.add(rects.len())).region = std::mem::zeroed();
+            }
+        }
+    }
+}
+
+fn monotonic_ns() -> u64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+}

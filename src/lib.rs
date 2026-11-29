@@ -2,6 +2,7 @@
 //! through PipeWire and screenshots, from limen over the standard
 //! `ext-image-copy-capture-v1` protocol. See `docs/architecture.md`.
 
+pub mod alloc;
 pub mod capture;
 pub mod chooser;
 pub mod config;
@@ -11,3 +12,4 @@ pub mod negotiate;
 pub mod pods;
 pub mod restore;
 pub mod source;
+pub mod stream;
