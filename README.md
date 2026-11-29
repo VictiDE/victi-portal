@@ -20,7 +20,7 @@ Status: `ScreenCast` (outputs and windows chosen in a picker, dmabuf or shared m
 
 The session sets `XDG_CURRENT_DESKTOP=victi`, so xdg-desktop-portal reads `victi-portals.conf`: `Access`, `Inhibit`, `ScreenCast`, `Screenshot`, `Settings` and `Wallpaper` from victi-portal, `Settings` from victi-portal alone (so gtk's gsettings do not answer over it), everything else (the file chooser first, and `Notification`, which xdg-desktop-portal-gtk sends to the shell's `org.freedesktop.Notifications`) from xdg-desktop-portal-gtk.
 
-The dialogs' scenes are found in `$VICTI_SCENES/portal/` (as the session launcher names the shell's scenes), `PREFIX/share/victi/scenes/portal/` next to the binary, `/usr/share/victi/scenes/portal/`, or this checkout's `data/scenes/` (whose `lib` links to `../../../victi-shell/lib`). Without them nothing that needs the user is answered: the portal never shares without asking.
+The dialogs' scenes are found in `$VICTI_SCENES/portal/` (as the session launcher names the shell's scenes), `PREFIX/share/victi/scenes/portal/` next to the binary (`PREFIX/lib/victi-portal`), in a debug build this checkout's `data/scenes/` (whose `lib` links to `../../../victi-shell/lib`), then `/usr/share/victi/scenes/portal/`. A release binary carries no path of the machine it was built on. Without them nothing that needs the user is answered: the portal never shares without asking.
 
 ## The dialogs
 

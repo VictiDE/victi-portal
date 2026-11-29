@@ -67,7 +67,15 @@ pub struct PickerSettings {
     pub socket: Option<PathBuf>,
 }
 
-/// The folders the scenes may be in, in order.
+/// Where a package puts the scenes (`just install /usr`), and the last
+/// place looked.
+pub const INSTALLED_SCENES: &str = "/usr/share/victi/scenes";
+
+/// The folders the scenes may be in, in order: `$VICTI_SCENES`,
+/// `PREFIX/share/victi/scenes` next to the binary (`PREFIX/lib/victi-portal`),
+/// this checkout's `data/scenes` in a debug build only (`cargo run`, the
+/// tests: a release binary carries no path of the machine it was built
+/// on), then [`INSTALLED_SCENES`].
 pub fn scene_dirs(env: Option<std::ffi::OsString>, exe: Option<PathBuf>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(dir) = env.filter(|d| !d.is_empty()) {
@@ -80,8 +88,15 @@ pub fn scene_dirs(env: Option<std::ffi::OsString>, exe: Option<PathBuf>) -> Vec<
     {
         out.push(prefix.join("share/victi/scenes"));
     }
-    out.push(PathBuf::from("/usr/share/victi/scenes"));
-    out.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/scenes"));
+    #[cfg(debug_assertions)]
+    out.push(PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/data/scenes"
+    )));
+    let installed = PathBuf::from(INSTALLED_SCENES);
+    if !out.contains(&installed) {
+        out.push(installed);
+    }
     out
 }
 
@@ -1640,11 +1655,25 @@ mod tests {
         );
         assert_eq!(dirs[0], PathBuf::from("/x/scenes"));
         assert_eq!(dirs[1], PathBuf::from("/opt/victi/share/victi/scenes"));
-        assert_eq!(dirs[2], PathBuf::from("/usr/share/victi/scenes"));
-        assert!(dirs[3].ends_with("data/scenes"));
+        // The installed location last; the sources' only in a debug build.
+        assert_eq!(dirs.last(), Some(&PathBuf::from(INSTALLED_SCENES)));
+        let sources = dirs
+            .iter()
+            .any(|p| p.starts_with(env!("CARGO_MANIFEST_DIR")));
+        assert_eq!(sources, cfg!(debug_assertions));
+        assert_eq!(dirs.len(), if cfg!(debug_assertions) { 4 } else { 3 });
+        // Installed in /usr: looked for once.
+        let usr = scene_dirs(None, Some("/usr/lib/victi-portal".into()));
+        assert_eq!(usr[0], PathBuf::from(INSTALLED_SCENES));
         assert_eq!(
-            scene_dirs(Some("".into()), None)[0],
-            PathBuf::from("/usr/share/victi/scenes")
+            usr.iter()
+                .filter(|p| *p == &PathBuf::from(INSTALLED_SCENES))
+                .count(),
+            1
+        );
+        assert_eq!(
+            scene_dirs(Some("".into()), None).last(),
+            Some(&PathBuf::from(INSTALLED_SCENES))
         );
     }
 

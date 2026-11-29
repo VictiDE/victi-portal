@@ -81,7 +81,8 @@ fn main() -> anyhow::Result<()> {
                     "usage: victi-portal [--config-dir DIR]\n\nServes {} on the session bus for xdg-desktop-portal.\n\
                      DIR holds victi.toml and limen.toml (the theme), and portal.toml; default\n\
                      $VICTI_CONFIG_DIR, else ~/.config/victi.\n\
-                     The dialogs' scenes: $VICTI_SCENES/portal/, else PREFIX/share/victi/scenes/portal/.\n\
+                     The dialogs' scenes: $VICTI_SCENES/portal/, else PREFIX/share/victi/scenes/portal/,\n\
+                     else /usr/share/victi/scenes/portal/.\n\
                      Environment: VICTI_PORTAL_UNATTENDED=1 and VICTI_PORTAL_SOURCE (no dialogs), VICTI_PORTAL_ACCESS,\n\
                      VICTI_PORTAL_INDICATOR, VICTI_PORTAL_WALLPAPER, VICTI_PORTAL_LOGIND_BUS (logind's LockedHint,\n\
                      with XDG_SESSION_ID),\n\
