@@ -57,7 +57,9 @@ async fn access(conn: &zbus::Connection, token: &str) -> Answer {
             ACCESS,
             "AccessDialog",
             &(
-                portal::path(&format!("/org/freedesktop/portal/desktop/request/t/{token}")),
+                portal::path(&format!(
+                    "/org/freedesktop/portal/desktop/request/t/{token}"
+                )),
                 "org.example.Test",
                 "",
                 "Allow it?",
@@ -78,7 +80,9 @@ async fn screenshot(conn: &zbus::Connection, token: &str) -> Answer {
             portal::SCREENSHOT,
             "Screenshot",
             &(
-                portal::path(&format!("/org/freedesktop/portal/desktop/request/t/{token}")),
+                portal::path(&format!(
+                    "/org/freedesktop/portal/desktop/request/t/{token}"
+                )),
                 "org.example.Test",
                 "",
                 HashMap::<&str, Value<'_>>::new(),
@@ -209,7 +213,10 @@ fn a_restarted_frontend_is_answered() {
             assert!(may_call(&second, "second").await, "the new frontend");
             // And a third time, while the second goes on running.
             let third = stand_in(&bus.address).await;
-            assert!(may_call(&third, "third").await, "the frontend that took over");
+            assert!(
+                may_call(&third, "third").await,
+                "the frontend that took over"
+            );
             assert!(
                 !may_call(&second, "replaced").await,
                 "a frontend that lost the name is a stranger"

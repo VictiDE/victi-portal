@@ -368,7 +368,10 @@ const POINTS: [(u32, u32); 4] = [(320, 250), (960, 250), (320, 560), (960, 560)]
 
 fn shows(limen: &Limen, path: &Path, c: [[u8; 3]; 4]) -> bool {
     let shot = limen.screenshot(path);
-    POINTS.iter().zip(c).all(|(&(x, y), c)| near(pixel(&shot, x, y), c))
+    POINTS
+        .iter()
+        .zip(c)
+        .all(|(&(x, y), c)| near(pixel(&shot, x, y), c))
 }
 
 const RED: [u8; 3] = [220, 40, 40];
