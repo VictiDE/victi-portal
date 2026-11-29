@@ -1,0 +1,286 @@
+//! `org.freedesktop.impl.portal.ScreenCast`, version 5.
+//!
+//! `CreateSession` exports a `Session`; `SelectSources` records what the
+//! application asks for (types, multiple, cursor mode, persist mode,
+//! restore data); `Start` chooses the sources (restore data first, then the
+//! configured choice, see `chooser`), starts one PipeWire stream per source
+//! and returns their node ids, with `restore_data` when the application
+//! asked to persist.
+
+use std::{collections::HashMap, sync::Arc};
+
+use zbus::{
+    interface,
+    object_server::ObjectServer,
+    zvariant::{OwnedObjectPath, OwnedValue, Value},
+};
+
+use super::{
+    CastSession, Portal, Results, option,
+    response::{CANCELLED, OTHER, SUCCESS},
+    session::{RequestGuard, SessionObject},
+    value,
+};
+use crate::{
+    chooser::{self, Selection},
+    restore::{self, persist},
+    source::{SourceKind, cursor_modes},
+};
+
+pub struct ScreenCast {
+    portal: Arc<Portal>,
+}
+
+impl ScreenCast {
+    pub fn new(portal: Arc<Portal>) -> Self {
+        Self { portal }
+    }
+}
+
+#[interface(name = "org.freedesktop.impl.portal.ScreenCast")]
+impl ScreenCast {
+    async fn create_session(
+        &self,
+        handle: OwnedObjectPath,
+        session_handle: OwnedObjectPath,
+        app_id: String,
+        _options: HashMap<String, OwnedValue>,
+        #[zbus(object_server)] server: &ObjectServer,
+    ) -> (u32, Results) {
+        tracing::info!(app_id, session = %session_handle.as_str(), "CreateSession");
+        let _ = handle;
+        let exported = server
+            .at(
+                session_handle.as_ref(),
+                SessionObject {
+                    portal: Arc::clone(&self.portal),
+                    path: session_handle.clone(),
+                },
+            )
+            .await;
+        match exported {
+            Ok(true) => {}
+            Ok(false) => return (OTHER, Results::new()),
+            Err(err) => {
+                tracing::warn!("exporting the session: {err}");
+                return (OTHER, Results::new());
+            }
+        }
+        self.portal.sessions.lock().unwrap().insert(
+            session_handle.clone(),
+            CastSession {
+                app_id,
+                cursor_mode: cursor_modes::HIDDEN,
+                ..CastSession::default()
+            },
+        );
+        let mut results = Results::new();
+        results.insert("session_id".into(), value(session_handle.as_str()));
+        (SUCCESS, results)
+    }
+
+    async fn select_sources(
+        &self,
+        _handle: OwnedObjectPath,
+        session_handle: OwnedObjectPath,
+        app_id: String,
+        options: HashMap<String, OwnedValue>,
+    ) -> (u32, Results) {
+        let types: u32 = option(&options, "types").unwrap_or(0);
+        let multiple: bool = option(&options, "multiple").unwrap_or(false);
+        let cursor_mode: u32 = option(&options, "cursor_mode").unwrap_or(cursor_modes::HIDDEN);
+        let persist_mode: u32 = option(&options, "persist_mode").unwrap_or(persist::NONE);
+        let restore = options
+            .get("restore_data")
+            .and_then(|v| restore::decode(&Value::from(v.try_clone().ok()?)));
+        tracing::info!(
+            app_id,
+            types,
+            multiple,
+            cursor_mode,
+            persist_mode,
+            restoring = restore.is_some(),
+            "SelectSources"
+        );
+        let available_types = self.portal.backend.source_types();
+        let available_cursors = self.portal.backend.cursor_modes();
+        if types & !available_types != 0 && types & available_types == 0 {
+            return (OTHER, Results::new());
+        }
+        if cursor_mode.count_ones() > 1 || cursor_mode & !available_cursors != 0 {
+            tracing::warn!(cursor_mode, "unsupported cursor mode");
+            return (OTHER, Results::new());
+        }
+        let mut sessions = self.portal.sessions.lock().unwrap();
+        let Some(session) = sessions.get_mut(&session_handle) else {
+            return (OTHER, Results::new());
+        };
+        if session.started {
+            return (OTHER, Results::new());
+        }
+        session.types = types & available_types;
+        session.multiple = multiple;
+        session.cursor_mode = if cursor_mode == 0 {
+            cursor_modes::HIDDEN
+        } else {
+            cursor_mode
+        };
+        session.persist_mode = persist_mode.min(persist::PERSISTENT);
+        session.restore = restore;
+        session.selected = true;
+        (SUCCESS, Results::new())
+    }
+
+    async fn start(
+        &self,
+        handle: OwnedObjectPath,
+        session_handle: OwnedObjectPath,
+        app_id: String,
+        _parent_window: String,
+        _options: HashMap<String, OwnedValue>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> (u32, Results) {
+        tracing::info!(app_id, session = %session_handle.as_str(), "Start");
+        let request = RequestGuard::new(conn, &handle).await;
+        let answer = self.start_inner(&session_handle).await;
+        let cancelled = request.is_cancelled();
+        request.finish().await;
+        match answer {
+            Ok(results) if !cancelled => (SUCCESS, results),
+            Ok(_) => {
+                self.portal.close_session(&session_handle, false).await;
+                (CANCELLED, Results::new())
+            }
+            Err(err) => {
+                tracing::warn!("Start failed: {err:#}");
+                (OTHER, Results::new())
+            }
+        }
+    }
+
+    #[zbus(property)]
+    async fn available_source_types(&self) -> u32 {
+        self.portal.backend.source_types()
+    }
+
+    #[zbus(property)]
+    async fn available_cursor_modes(&self) -> u32 {
+        self.portal.backend.cursor_modes()
+    }
+
+    #[zbus(property, name = "version")]
+    async fn version(&self) -> u32 {
+        5
+    }
+}
+
+impl ScreenCast {
+    async fn start_inner(&self, path: &OwnedObjectPath) -> anyhow::Result<Results> {
+        let (selection, cursor_mode, persist_mode, restore) = {
+            let mut sessions = self.portal.sessions.lock().unwrap();
+            let session = sessions
+                .get_mut(path)
+                .ok_or_else(|| anyhow::anyhow!("no such session"))?;
+            anyhow::ensure!(!session.started, "the session was started already");
+            session.started = true;
+            (
+                Selection {
+                    types: session.types,
+                    multiple: session.multiple,
+                },
+                session.cursor_mode,
+                session.persist_mode,
+                session.restore.clone(),
+            )
+        };
+        let sources = self.portal.backend.sources().await?;
+        let restored = restore
+            .as_deref()
+            .and_then(|r| restore::resolve(r, &sources, selection));
+        let chosen = match restored {
+            Some(chosen) => {
+                tracing::info!("restored the previous choice");
+                chosen
+            }
+            None => {
+                let specs = match &self.portal.config.source {
+                    Some(text) => chooser::parse_specs(text).unwrap_or_else(|e| {
+                        tracing::warn!("ignoring the configured source: {e}");
+                        Vec::new()
+                    }),
+                    None => Vec::new(),
+                };
+                chooser::choose(&sources, selection, &specs)?
+            }
+        };
+
+        let mut streams = Vec::new();
+        let mut ids = Vec::new();
+        for (index, source) in chosen.iter().enumerate() {
+            let portal = Arc::clone(&self.portal);
+            let closed_path = path.clone();
+            let closed = Box::new(move || {
+                if let Some(conn) = portal.connection.get() {
+                    let portal = Arc::clone(&portal);
+                    conn.executor()
+                        .spawn(
+                            async move { portal.close_session(&closed_path, true).await },
+                            "stream closed",
+                        )
+                        .detach();
+                }
+            });
+            match self
+                .portal
+                .backend
+                .start_stream(source.clone(), cursor_mode, closed)
+                .await
+            {
+                Ok((id, started)) => {
+                    tracing::info!(
+                        node_id = started.node_id,
+                        "streaming {}",
+                        source.describe()
+                    );
+                    ids.push(id);
+                    let mut props: HashMap<String, OwnedValue> = HashMap::new();
+                    props.insert("id".into(), value(index.to_string()));
+                    props.insert("source_type".into(), value(source.kind.type_bit()));
+                    props.insert(
+                        "size".into(),
+                        value((started.size.0 as i32, started.size.1 as i32)),
+                    );
+                    if source.kind == SourceKind::Output
+                        && let Some(position) = source.position
+                    {
+                        props.insert("position".into(), value(position));
+                    }
+                    streams.push((started.node_id, props));
+                }
+                Err(err) => {
+                    for id in ids {
+                        self.portal.backend.stop_stream(id);
+                    }
+                    return Err(err.context(format!("streaming {}", source.describe())));
+                }
+            }
+        }
+        if let Some(session) = self.portal.sessions.lock().unwrap().get_mut(path) {
+            session.streams = ids;
+        } else {
+            // Closed while starting.
+            for id in ids {
+                self.portal.backend.stop_stream(id);
+            }
+            anyhow::bail!("the session was closed");
+        }
+
+        let mut results = Results::new();
+        results.insert("streams".into(), value(streams));
+        if persist_mode != persist::NONE {
+            results.insert("persist_mode".into(), value(persist_mode));
+            results.insert("restore_data".into(), restore::encode(&chosen));
+        }
+        Ok(results)
+    }
+}
