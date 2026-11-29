@@ -47,6 +47,13 @@ pub const FRONTEND: &str = "org.freedesktop.portal.Desktop";
 /// keeps out the session's other processes too, so that no request skips
 /// the frontend's own checks (the permission store, Access before a
 /// non-interactive screenshot) or claims another application's app id.
+///
+/// The owner is asked of the bus for every call (`GetNameOwner`), never
+/// kept: the frontend may start after the portal, be restarted (a new
+/// unique name), or be replaced, and the answer is whoever owns the name
+/// when the call is handled. Unique names are never given twice, so a
+/// frontend that went away cannot be confused with the one that came
+/// after it. (Tested across restarts in `tests/restart.rs`.)
 pub async fn from_frontend(
     conn: &zbus::Connection,
     header: &zbus::message::Header<'_>,
@@ -68,9 +75,13 @@ pub async fn from_frontend(
         return Ok(());
     }
     let member = header.member().map(|m| m.to_string()).unwrap_or_default();
+    // Who the frontend is now, so a refusal says why: nobody (it is not
+    // running), or another connection.
+    let frontend = owner.as_ref().map_or("nobody", |o| o.as_str());
     tracing::warn!(
         sender = sender.as_str(),
         member,
+        frontend,
         "refused a call that does not come from xdg-desktop-portal"
     );
     Err(zbus::fdo::Error::AccessDenied(format!(
