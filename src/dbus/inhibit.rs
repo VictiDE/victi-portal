@@ -196,7 +196,8 @@ impl Inhibit {
                 let watch = async move {
                     let mut was = locked;
                     loop {
-                        async_io::Timer::after(std::time::Duration::from_secs(2)).await;
+                        // logind's change signal (or a look now and then).
+                        portal.lock.changed(was).await;
                         let open: Vec<OwnedObjectPath> = monitors.lock().unwrap().clone();
                         if open.is_empty() {
                             return;

@@ -83,7 +83,8 @@ fn main() -> anyhow::Result<()> {
                      $VICTI_CONFIG_DIR, else ~/.config/victi.\n\
                      The dialogs' scenes: $VICTI_SCENES/portal/, else PREFIX/share/victi/scenes/portal/.\n\
                      Environment: VICTI_PORTAL_UNATTENDED=1 and VICTI_PORTAL_SOURCE (no dialogs), VICTI_PORTAL_ACCESS,\n\
-                     VICTI_PORTAL_INDICATOR, VICTI_PORTAL_WALLPAPER, VICTI_PORTAL_LOGIND_BUS,\n\
+                     VICTI_PORTAL_INDICATOR, VICTI_PORTAL_WALLPAPER, VICTI_PORTAL_LOGIND_BUS (logind's LockedHint,\n\
+                     with XDG_SESSION_ID),\n\
                      VICTI_PORTAL_SCREENSHOT_DIR, VICTI_PORTAL_MAX_FRAMERATE, VICTI_PORTAL_NO_DMABUF,\n\
                      VICTI_PORTAL_LOG.",
                     dbus::BUS_NAME
