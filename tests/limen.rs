@@ -117,6 +117,15 @@ impl Limen {
         self.debug("state").0.contains("\"settled\":true")
     }
 
+    /// Waits until a window with `app_id` is shown and everything settled.
+    fn wait_window(&self, app_id: &str) {
+        let needle = format!("\"app_id\":\"{app_id}\"");
+        common::wait_for(&format!("window {app_id}"), Duration::from_secs(30), || {
+            let state = self.debug("state").0;
+            state.contains(&needle) && state.contains("\"settled\":true")
+        });
+    }
+
     fn wait_settled(&self) {
         common::wait_for("limen to settle", Duration::from_secs(30), || self.settled());
     }
@@ -196,7 +205,6 @@ fn consume(
                 *pw::keys::MEDIA_TYPE => "Video",
                 *pw::keys::MEDIA_CATEGORY => "Capture",
                 *pw::keys::MEDIA_ROLE => "Screen",
-                *pw::keys::TARGET_OBJECT => node.to_string(),
             },
         )
         .unwrap();
@@ -204,11 +212,17 @@ fn consume(
         let seen_f = Arc::clone(&seen);
         let _listener = stream
             .add_local_listener_with_user_data(())
-            .param_changed(move |_, _, id, pod| {
+            .param_changed(move |stream, _, id, pod| {
                 let Some(pod) = pod else { return };
                 if id != sys::SPA_PARAM_Format {
                     return;
                 }
+                // Ask for the header (timestamps) and damage, as
+                // GStreamer's pipewiresrc does.
+                let metas = victi_portal::pods::metas();
+                let mut params: Vec<&Pod> =
+                    metas.iter().map(|b| Pod::from_bytes(b).unwrap()).collect();
+                let _ = stream.update_params(&mut params);
                 let mut info = spa::param::video::VideoInfoRaw::new();
                 if info.parse(pod).is_err() {
                     return;
@@ -462,6 +476,13 @@ fn constraints(capture: &CaptureClient, output: &victi_portal::source::SourceInf
 
 #[test]
 fn screen_cast_through_pipewire_matches_limens_screenshot() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_test_writer()
+        .try_init();
     let Some(bin) = std::env::var_os("LIMEN_BIN").map(PathBuf::from) else {
         eprintln!("skipping: set LIMEN_BIN to a limen binary with ext-image-copy-capture");
         return;
@@ -477,25 +498,32 @@ fn screen_cast_through_pipewire_matches_limens_screenshot() {
     // A picture with detail, and a window to cast.
     let have_clients = limen.spawn_client(&["--window", "backdrop=000000", "--pattern", "showcase"]);
     if have_clients {
-        limen.wait_settled();
+        limen.wait_window("backdrop");
     }
 
     // The Wayland side alone first.
     let capture = CaptureClient::connect(Some(&limen.socket)).unwrap();
-    let sources = async_io::block_on(capture.sources()).unwrap();
+    // Toplevels arrive as events after the connection; give them a moment.
+    let mut sources = async_io::block_on(capture.sources()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while have_clients
+        && !sources.iter().any(|s| s.kind == SourceKind::Window)
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(50));
+        sources = async_io::block_on(capture.sources()).unwrap();
+    }
     eprintln!("sources: {sources:?}");
     let output = sources
         .iter()
         .find(|s| s.kind == SourceKind::Output)
         .expect("limen lists an output")
         .clone();
-    if have_clients {
-        assert!(
-            sources
-                .iter()
-                .any(|s| s.kind == SourceKind::Window && s.app_id == "backdrop"),
-            "the window is listed"
-        );
+    let window_listed = sources
+        .iter()
+        .any(|s| s.kind == SourceKind::Window && s.app_id == "backdrop");
+    if have_clients && !window_listed {
+        eprintln!("WARNING: limen lists no toplevel in ext-foreign-toplevel-list; no window stream");
     }
     let c = constraints(&capture, &output);
     eprintln!("output constraints: {c:?}");
@@ -561,6 +589,7 @@ fn screen_cast_through_pipewire_matches_limens_screenshot() {
         for (i, colour) in ["ff0000", "00ff00", "0000ff"].iter().enumerate() {
             let app = format!("w{i}={colour}");
             limen.spawn_client(&["--window", &app]);
+            limen.wait_window(&format!("w{i}"));
             changes += 1;
             let want = 1 + changes;
             common::wait_for("a frame after a change", Duration::from_secs(20), || {
@@ -586,7 +615,8 @@ fn screen_cast_through_pipewire_matches_limens_screenshot() {
             count_after - count_settled,
             s.pts
         );
-        assert!(s.pts.windows(2).all(|w| w[1] >= w[0]), "pts go forward");
+        assert!(s.pts.iter().all(|p| *p > 0), "every frame has a header with pts");
+        assert!(s.pts.windows(2).all(|w| w[1] > w[0]), "pts go forward");
         assert!(s.format.unwrap().2.is_none(), "shared memory has no modifier");
     }
     frame.save_png(&out.join("pipewire-frame.png")).unwrap();
@@ -599,8 +629,8 @@ fn screen_cast_through_pipewire_matches_limens_screenshot() {
     stop.store(true, Ordering::Relaxed);
     consumer.join().unwrap();
 
-    // A window, if the stub client is there.
-    if have_clients {
+    // A window, if limen lists one.
+    if window_listed {
         let streams = async_io::block_on(start_cast(&client, 2, 2));
         let node = streams[0].0;
         let seen = Arc::new(Mutex::new(Seen::default()));

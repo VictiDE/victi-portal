@@ -634,6 +634,7 @@ impl Ctx {
             // SAFETY: PipeWire hands a valid buffer with `n_datas` datas for
             // the duration of the callback; we fill them in as the producer.
             let spa = unsafe { &mut *(*buffer).buffer };
+            tracing::debug!(stream = id, metas = spa.n_metas, datas = spa.n_datas, "add_buffer");
             let datas = unsafe { std::slice::from_raw_parts_mut(spa.datas, spa.n_datas as usize) };
             let result: anyhow::Result<(Slot, BufferSpec)> = (|| match step {
                 Step::Shm(format) => {

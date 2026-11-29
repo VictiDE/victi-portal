@@ -544,6 +544,14 @@ fn run(
     let started = (|| -> anyhow::Result<()> {
         queue.roundtrip(&mut state).context("the first roundtrip")?;
         queue.roundtrip(&mut state).context("the second roundtrip")?;
+        tracing::debug!(
+            outputs = state.outputs.len(),
+            toplevels = state.toplevels.len(),
+            toplevel_list = state.globals.toplevel_list.is_some(),
+            toplevel_sources = state.globals.toplevel_sources.is_some(),
+            dmabuf = state.globals.dmabuf.is_some(),
+            "connected to the compositor"
+        );
         anyhow::ensure!(
             state.globals.capture.is_some(),
             "the compositor has no ext_image_copy_capture_manager_v1"
@@ -997,6 +1005,7 @@ impl Dispatch<WlRegistry, ()> for State {
                 version,
             } => {
                 let g = &mut state.globals;
+                tracing::trace!(interface, version, "global");
                 match interface.as_str() {
                     "wl_shm" => g.shm = Some(registry.bind(name, 1, qh, ())),
                     "zwp_linux_dmabuf_v1" if version >= 3 => {
