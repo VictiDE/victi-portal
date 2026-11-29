@@ -100,7 +100,7 @@ Threads: zbus runs the D-Bus objects on its executor; `capture` owns the Wayland
 ## How a screen share goes
 
 1. An application asks xdg-desktop-portal for a screen cast; the frontend calls `CreateSession`, which exports a `Session` object, then `SelectSources` with `types`, `multiple`, `cursor_mode`, `persist_mode` and perhaps `restore_data`.
-2. `Start` chooses the sources: the restore data first, if its grant still exists and every source in it is found again; else it asks the `Ui` (the picker; with `source` configured in `portal.toml`, the configured choice). `types` and `multiple` are honoured. While the session is locked no dialog opens and `Start` fails.
+2. `Start` chooses the sources: the restore data first, if its grant still exists and every source in it is found again; else it asks the `Ui` (the picker; only with `unattended`, the configured choice). `types` and `multiple` are honoured. While the session is locked `Start` fails, restored or not.
 3. For each source, `stream` opens a capture session and, on its first constraints, a PipeWire stream (`Video/Source`, a driver, allocating its own buffers) that offers the formats limen can fill. `Start` answers with each stream's node id, size, source type and, for outputs, position; with "remember" also `persist_mode` and `restore_data`, without it `persist_mode` 0.
 4. A consumer links (through the restricted PipeWire connection the frontend hands out with `OpenPipeWireRemote`) and picks a format; buffers are allocated and each is also registered with limen as a `wl_buffer` of the session.
 5. While the stream is streaming: dequeue a free buffer, ask limen to capture into it, and on `ready` fill in the chunk, the header metadata (presentation time from limen, sequence number), video damage and, in cursor mode metadata, the cursor, and queue it. The next capture is asked for at once; limen answers when the source changes, so an unchanged screen sends no frames. `max_framerate` caps the rate.
@@ -122,7 +122,7 @@ Without a DRM device in the constraints (limen on a software renderer) or with `
 
 ## The dialogs
 
-The picker, the area and the loupe, and the Access dialog are scaena scenes embedded in the portal (`pleamar::embed`), the way victi-lock shows its scene: the portal makes the surfaces on a Wayland connection of its own and gives them their roles; scaena draws on them. They are asked for through the `Ui` trait (`picker/mod.rs`): `choose_sources`, `screenshot`, `pick_color`, `access`. `ScenePicker` shows them; `Configured` answers without asking (the configured `source`, the first output, the pixel under the pointer, the configured access), which is what tests, kiosks and `portal.toml`'s `source` get; `Unavailable` refuses everything that needs a person, which is what the portal runs with when the scenes cannot be found, so nothing is shared without being asked.
+The picker, the area and the loupe, and the Access dialog are scaena scenes embedded in the portal (`pleamar::embed`), the way victi-lock shows its scene: the portal makes the surfaces on a Wayland connection of its own and gives them their roles; scaena draws on them. They are asked for through the `Ui` trait (`picker/mod.rs`): `choose_sources`, `screenshot`, `pick_color`, `access`. `ScenePicker` shows them; `Configured` answers without asking (the configured `source`, the first output, the pixel under the pointer, the configured access), only with `unattended = true` (tests, kiosks; see Consent); `Unavailable` refuses everything that needs a person, which is what the portal runs with when the scenes cannot be found, so nothing is shared without being asked.
 
 ### Where the scenes are, and what they look like
 
@@ -145,6 +145,8 @@ The logic is `sources.rs` (pure, tested); `scene.rs` turns its view into facts e
 
 ### Screenshots
 
+Screenshots are written as new files only (created exclusively, so never through a symbolic link planted in the folder; `name (2).png` and so on when taken), readable by the user only (0600), in `screenshot_dir`, else `$XDG_PICTURES_DIR/Screenshots`, else `~/Pictures/Screenshots`; without `HOME` there is no folder and the request fails, rather than writing to `/tmp`.
+
 Interactive: the outputs' frames are taken first (before anything of the portal shows), then the picker with Screens, Windows and Area; `target` 1 or 2 leaves only that tab, 4 goes straight to the area. A screen gives its frozen frame, a window a capture of the window now, the area the dragged part of a frozen frame. The area: one overlay per output (up to four) showing the output's frozen frame (a `wl_shm` picture through a viewport, pixel for pixel), the scene on a subsurface over it: the rest dimmed, the area's edge and corner handles, its size in pixels, the hints. Dragging with the button makes the area (a release confirms it, an area of a few pixels is a click and selects nothing); the keyboard alone works too (arrows move a point, Shift ten times as far, Space starts and ends the area, Enter takes it, Escape cancels). The logic is `select.rs`.
 
 `PickColor`: the same overlays in point mode with the loupe: 15 × 15 pixels around the point, each a square cell with a faint grid, the middle one outlined, in a round lens with the accent as its rim, drawn by the portal (`loupe.rs`) on a subsurface that follows the point (a picture made bigger by the card would be smoothed); the scene draws the plate under it with the colour's swatch and `#rrggbb`. A click or Enter picks the frozen frame's pixel; arrows move the point a pixel at a time. The colour is answered as sRGB fractions.
@@ -157,7 +159,45 @@ Interactive: the outputs' frames are taken first (before anything of the portal 
 
 Dialogs come one at a time: a request waits for the dialog before it (or for its own cancellation). A request closed by the application (`Request.Close`) takes its dialog away and answers 1.
 
-No dialog opens while the session is locked: limen would not show it (only lock surfaces are drawn, input goes only to the lock), and it would wait behind the lock and appear after the unlock without anybody having asked for anything. A plain Wayland client cannot see the lock, so the portal reads logind's `LockedHint` of its session (`/org/freedesktop/login1/session/auto`; `lock.rs`): while it is set, `Start` that needs the picker, interactive screenshots, `PickColor`, `Access` and a wallpaper's preview fail (response 2). A lock program must set the hint for this to work (see What other parts need). Streams already running go on, and show what limen allows while locked: outputs show the lock, windows are black (tested).
+No dialog opens while the session is locked: limen would not show it (only lock surfaces are drawn, input goes only to the lock), and it would wait behind the lock and appear after the unlock without anybody having asked for anything. A plain Wayland client cannot see the lock, so the portal reads logind's `LockedHint` of its session (`/org/freedesktop/login1/session/auto`; `lock.rs`): while it is set, every capture request fails (response 2), see Consent. A lock program must set the hint for this to work (see What other parts need). Streams already running go on, and show what limen allows while locked: outputs show the lock, windows are black (tested).
+
+## Consent
+
+Nothing of the screen leaves the portal unless the user agreed in a dialog VictiDE shows. The security review of 2026-11-29 found that the portal at `main` shared the first output, answered interactive screenshots and colours without asking, and answered any caller; this section is what holds now, and `tests/consent.rs` and `tests/frontend_rules.rs` check it.
+
+### What the frontend does, and what the backend must
+
+Observed on the installed xdg-desktop-portal (1.22.1) with a stand-in backend that records every call (`tests/frontend_rules.rs`, which fails if a new version changes this):
+
+| Request | The frontend, before the backend | So the backend |
+|---|---|---|
+| `Screenshot`, not interactive | asks `Access` ("Allow %s to Take a Screenshot?"; with our `victi-portals.conf` that is our Access dialog), unless the permission store already says yes for the app; if Access says no, the backend is never called (response 2) | takes the screenshot: the user agreed in our Access dialog, or once before and the permission store keeps it (the spec's "remember" for screenshots) |
+| `Screenshot`, interactive | asks nothing | shows the picker: choosing a screen, a window or an area is the consent |
+| `PickColor` | asks nothing | shows the loupe: clicking a pixel is the consent |
+| `ScreenCast.Start` | asks nothing | shows the picker, unless a restore token's grant says the user already chose (and that grant can be forgotten) |
+| `Wallpaper` | asks `Access` once ("Allow %s to Set Backgrounds?") | previews in the Access dialog if asked |
+
+The frontend passes `permission_store_checked: true` to `Screenshot` both ways, interactive or not, so it does not mean the user was asked; the backend does not rely on it.
+
+### Only the frontend may call
+
+Every method of the impl interfaces that captures, asks or acts (`ScreenCast`, `Screenshot`, `Access`, `Inhibit`, `Wallpaper`, and `Close` on their `Session` and `Request` objects) first checks that the caller's unique name owns `org.freedesktop.portal.Desktop` (`dbus::from_frontend`, `GetNameOwner`), and answers `org.freedesktop.DBus.Error.AccessDenied` otherwise, without a dialog. Sandboxed applications cannot reach `org.freedesktop.impl.portal.*` anyway (Flatpak's D-Bus proxy); this keeps the session's other processes from skipping the frontend's checks, posing as another app id, or closing another application's session. Not checked: `Settings` (what it answers, every application gets through the frontend) and `org.victi.portal.Captures1` (the shell's; same-user processes can read it and stop casts, which they could also do by other means; sandboxed ones cannot reach it). `tests/dbus.rs` (`only_the_frontend_may_call`) and `tests/consent.rs` check a stranger is refused.
+
+### Asking nobody is explicit
+
+`Configured` (no dialogs: the configured `source` or the first output, the configured output for interactive screenshots, the pixel under the pointer, `access = "grant"`) runs only with `unattended = true` in `portal.toml` (`VICTI_PORTAL_UNATTENDED=1`), which the portal logs as a warning at start: any application can then capture the screen unseen, for kiosks and tests only. `source` alone no longer turns the picker off, and `access = "grant"` without `unattended` asks. Without the scenes the portal runs with `Unavailable`, which refuses everything that needs a person.
+
+### Never while locked
+
+While logind's `LockedHint` says the session is locked, every capture request fails at once with response 2 and no dialog opens: `ScreenCast.Start` (restored or not), `Screenshot` (interactive or not), `PickColor`, `AccessDialog`, `SetWallpaperURI`. Streams that are already running go on and show what limen allows (the lock on outputs, black windows).
+
+### What the dialogs do against tricks, and what they cannot
+
+- They are overlay layer surfaces (`zwlr_layer_shell_v1` overlay layer) over every edge of the output, with the keyboard exclusively: the requesting application keeps no keyboard while one is up, and clicks on the dimmed desktop go to the dialog, not to the application.
+- A confirmation (Enter, Share, Grant, a click on a card, picking a pixel or finishing an area) counts only once the dialog has been shown for half a second (`ARM` in `scene.rs`): a key or a click meant for the application cannot confirm a dialog that just appeared on top of it. Escape and Cancel count at once. `tests/consent.rs` presses Enter the moment the picker appears and checks the picker stays.
+- Deny has the focus in Access, so Enter alone never grants.
+- They say who asks (the app id the frontend gives, as plain text without control characters, at most 64 characters, "An application" for an unsandboxed program) and what would be shared (each screen's picture, each window's live miniature, title and app id; the area's size; the colour's value).
+- Limits: limen offers `zwlr_layer_shell_v1` to sandboxed clients too, so an application can put an overlay of its own over the portal's (stacking among overlay surfaces is the compositor's) or draw a dialog that looks like it. A dialog that cannot be covered or imitated needs a layer only the portal may use, or limen hiding layer-shell from sandboxed clients (see What other parts need). The app id is what the frontend says: a sandbox's id, or nothing for an unsandboxed program, which could be anything.
 
 ## Remembered choices
 
@@ -252,7 +292,7 @@ Global shortcuts are the window manager's: metator binds keys through limen (`li
 ## Tests
 
 - Unit tests: formats, negotiation, SPA pods (the cursor meta too), the configured choice, restore data (versions 1 and 2), grants (persisted, forgotten, a broken file), settings, PNG, crop and smaller images, file names and URIs; the dialogs' logic: the picker (focus ring, tabs, grid scrolling, single and multiple choice, switches, presses, windows coming and going, the area tab), the area and the point (drag, keyboard, buffer pixels at scale 2), the loupe's pixels, Access (Deny first), the keys; the scenes load; the theme's names are the shell's.
-- `tests/dbus.rs`: the interfaces on a private `dbus-daemon` with a fake `Backend` and a fake `Ui`: properties, the picker's answer in `Start` (pointer off, remember or not), cancelling, closing the request while the picker is up, interactive screenshots and `PickColor` through the `Ui`, `target`, no dialog while locked, restore data across a portal restart (the same state file), a forgotten grant, version 1 tokens, `Captures1` (sessions, `Active`, `Stop`, `StopAll`, the indicator command), Settings.
+- `tests/dbus.rs`: the interfaces on a private `dbus-daemon` with a fake `Backend` and a fake `Ui` (the test's client owns `org.freedesktop.portal.Desktop`, as the frontend does): a stranger refused on every interface, properties, the picker's answer in `Start` (pointer off, remember or not), cancelling, closing the request while the picker is up, interactive screenshots and `PickColor` through the `Ui`, `target`, no dialog while locked, restore data across a portal restart (the same state file), a forgotten grant, version 1 tokens, `Captures1` (sessions, `Active`, `Stop`, `StopAll`, the indicator command), Settings.
 - `tests/lazy.rs`: the binary with no compositor and no PipeWire answers Settings and fails casts and screenshots as requests; with limen, a screenshot works without PipeWire, a cast works once PipeWire starts, the session is closed when it stops, and a cast works when it is back.
 - `tests/limen.rs`, `tests/frontend.rs`: as before (frames compared with limen's screenshots, through the impl interface and through the real frontend and GStreamer).
 - `tests/picker.rs`: the dialogs on headless limen (1280 × 720) with the binary and its scenes, driven through limen's debug socket like a person: the picker (to the windows' tab, the second window, the pointer off, remember on, Enter shares it with restore data), Escape cancels (in light, high contrast dark and light), an interactive screenshot of a dragged area equal to the screen as it was, a window chosen with the keyboard, a colour picked under the loupe equal to limen's pixel. Pictures in `target/artifacts/`.
@@ -261,6 +301,8 @@ Global shortcuts are the window manager's: metator binds keys through limen (`li
 - `tests/inhibit.rs`: through the real frontend with a fake logind: `sleep:idle` held with the reason, no idleness for an `ext-idle-notify-v1` client while inhibited and idleness after the request is closed, a monitor hearing the lock.
 - `tests/wallpaper.rs`: through the real frontend: set (copied, handed to a stand-in command), previewed in the dialog and cancelled, and failing without the command.
 - `tests/notification.rs`: Notification through the frontend and xdg-desktop-portal-gtk to a stand-in `org.freedesktop.Notifications`.
+- `tests/consent.rs`: through the real frontend with the scenes and `source` set (but not `unattended`): a cast, an interactive screenshot and `PickColor` each show the portal's dialog and Escape answers 1 with nothing captured or written; Enter pressed the moment the picker appears is ignored; a non-interactive screenshot shows our Access, and Escape denies it; a direct call from another process is refused; while locked every one of them fails and no dialog opens.
+- `tests/frontend_rules.rs`: what the installed frontend asks before it calls a backend (above).
 - `tests/robust.rs`: many sessions, a window closing and an output unplugged mid-cast, the session locked by a test lock client, limen restarting.
 - `tests/settings.rs`, `tests/toolkit.rs`, `tests/data.rs`: as before.
 
@@ -270,11 +312,12 @@ Every test runs its own `dbus-daemon`, PipeWire, WirePlumber, limen, frontend an
 
 From limen:
 
-1. **A capture exclusion for the portal's own surfaces** (as `captures: hidden` in scaena's language says for pleamar-wm): a request on a surface, or a layer namespace rule, that leaves it out of output captures. Then the picker's screen cards could be live instead of a picture taken before it opened.
-2. **Smaller captures**: a capture session at a chosen size (`ext-image-copy-capture-v1` has none; a limen option on the session or a downscaled source). Miniatures cost a full-size buffer per window today.
-3. **A virtual pointer** for `RemoteDesktop`: `zwlr_virtual_pointer_manager_v1` (version 2, `create_virtual_pointer_with_output`), restricted from sandboxed clients like `zwp_virtual_keyboard_manager_v1`, its events injected as a real pointer's (through bindings, focus and idleness).
-4. **The lock state for privileged clients**, if victi-lock does not set logind's hint: an event telling `session_locked` / `session_unlocked` to clients other than the window manager (or limen setting `LockedHint` itself).
-5. A focused-window hint outside the window manager (`ext-foreign-toplevel-list-v1` has no state), for Screenshot's `target` 8 (the active window); metator's socket has it (`focus`) and could be used instead.
+1. **A layer for consent that nothing else can cover or imitate**: `zwlr_layer_shell_v1` hidden from sandboxed clients (as the capture globals are), or a layer above the overlay layer that only a named client (the portal, by its socket or a security-context-like registration) may use. Until then an application can stack an overlay of its own over the portal's dialogs.
+2. **A capture exclusion for the portal's own surfaces** (as `captures: hidden` in scaena's language says for pleamar-wm): a request on a surface, or a layer namespace rule, that leaves it out of output captures. Then the picker's screen cards could be live instead of a picture taken before it opened.
+3. **Smaller captures**: a capture session at a chosen size (`ext-image-copy-capture-v1` has none; a limen option on the session or a downscaled source). Miniatures cost a full-size buffer per window today.
+4. **A virtual pointer** for `RemoteDesktop`: `zwlr_virtual_pointer_manager_v1` (version 2, `create_virtual_pointer_with_output`), restricted from sandboxed clients like `zwp_virtual_keyboard_manager_v1`, its events injected as a real pointer's (through bindings, focus and idleness).
+5. **The lock state for privileged clients**, if victi-lock does not set logind's hint: an event telling `session_locked` / `session_unlocked` to clients other than the window manager (or limen setting `LockedHint` itself).
+6. A focused-window hint outside the window manager (`ext-foreign-toplevel-list-v1` has no state), for Screenshot's `target` 8 (the active window); metator's socket has it (`focus`) and could be used instead.
 
 From metator (its socket, `docs/ipc.md`), for `GlobalShortcuts`:
 

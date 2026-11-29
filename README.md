@@ -29,7 +29,11 @@ The dialogs' scenes are found in `$VICTI_SCENES/portal/` (as the session launche
 - **A colour**: the pixel under a loupe of 15 × 15 magnified pixels, picked with a click or Enter.
 - **Access**: the frontend's "may this application…?" (before screenshots and wallpapers); Deny has the focus first.
 
-They follow `victi.toml` (dark, light, high contrast, accent, font, reduced motion) and the shell's design system (`victi-shell/lib`). None opens while logind says the session is locked. See [docs/architecture.md](docs/architecture.md#the-dialogs).
+They follow `victi.toml` (dark, light, high contrast, accent, font, reduced motion) and the shell's design system (`victi-shell/lib`). See [docs/architecture.md](docs/architecture.md#the-dialogs).
+
+## Consent
+
+Nothing of the screen is shared without the user agreeing in a VictiDE dialog: the picker (casts, interactive screenshots), the loupe (colours), our Access dialog (which xdg-desktop-portal asks before a non-interactive screenshot; the test `frontend_rules` pins what the frontend does). The impl interfaces answer only the owner of `org.freedesktop.portal.Desktop` (others get `AccessDenied`). While logind says the session is locked every capture request fails and no dialog opens. A dialog takes no confirmation in its first half second on screen. Asking nobody takes `unattended = true`, said in the log; `source` alone no longer does it. Limits (limen offers layer-shell to sandboxed clients, so a dialog can be covered or imitated) and the details: [docs/architecture.md](docs/architecture.md#consent).
 
 ## For the shell
 
@@ -54,16 +58,17 @@ The directory is `--config-dir DIR`, else `VICTI_CONFIG_DIR`, else `~/.config/vi
 `~/.config/victi/portal.toml`, or the environment:
 
 ```toml
-# source = "output:HDMI-A-1"    # no picker: what a cast shares, output[:NAME], window[:APP_ID], comma-separated (kiosks, tests)
+# unattended = true             # ask nobody: any application can capture the screen unseen (kiosks, tests only)
+# source = "output:HDMI-A-1"    # with unattended: what a cast shares, output[:NAME], window[:APP_ID], comma-separated
 screenshot_dir = "~/Pictures/Screenshots"
 max_framerate = 60
 dmabuf = true
-access = "ask"                  # or "grant", "deny": Access without the dialog
+access = "ask"                  # or "deny"; "grant" only with unattended
 indicator = "victi-shell msg bar capture"   # run with on|off when capturing starts or stops ("" for nothing)
 wallpaper = "victi-shell msg wallpaper set" # run with PATH background|lockscreen|both
 ```
 
-`VICTI_PORTAL_SOURCE`, `VICTI_PORTAL_SCREENSHOT_DIR`, `VICTI_PORTAL_MAX_FRAMERATE`, `VICTI_PORTAL_NO_DMABUF=1`, `VICTI_PORTAL_ACCESS`, `VICTI_PORTAL_INDICATOR`, `VICTI_PORTAL_WALLPAPER`; `VICTI_SCENES` (where the scenes are), `VICTI_PORTAL_LOGIND_BUS` (logind's bus, default the system bus); `VICTI_PORTAL_LOG` sets the log filter (default `info`). Remembered choices are kept in `$XDG_STATE_HOME/victi/portal/grants.toml`, wallpapers in `$XDG_DATA_HOME/victi/wallpapers/`.
+`VICTI_PORTAL_UNATTENDED=1`, `VICTI_PORTAL_SOURCE`, `VICTI_PORTAL_SCREENSHOT_DIR`, `VICTI_PORTAL_MAX_FRAMERATE`, `VICTI_PORTAL_NO_DMABUF=1`, `VICTI_PORTAL_ACCESS`, `VICTI_PORTAL_INDICATOR`, `VICTI_PORTAL_WALLPAPER`; `VICTI_SCENES` (where the scenes are), `VICTI_PORTAL_LOGIND_BUS` (logind's bus, default the system bus); `VICTI_PORTAL_LOG` sets the log filter (default `info`). Remembered choices are kept in `$XDG_STATE_HOME/victi/portal/grants.toml`, wallpapers in `$XDG_DATA_HOME/victi/wallpapers/`.
 
 ## Tests
 
