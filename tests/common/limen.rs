@@ -248,6 +248,10 @@ pub struct Seen {
     pub last: Option<(Vec<u8>, usize)>,
     pub times: Vec<Instant>,
     pub pts: Vec<i64>,
+    /// Cursor metas seen: position, and the bitmap's size if it had one.
+    pub cursors: Vec<((i32, i32), Option<(u32, u32)>)>,
+    /// Buffers that carried the cursor and no picture.
+    pub cursor_only: usize,
 }
 
 /// A PipeWire consumer of `node` on its own thread. With `modifiers`, it
@@ -256,6 +260,18 @@ pub fn consume(
     fd: Option<std::os::fd::OwnedFd>,
     node: u32,
     modifiers: Option<Vec<u64>>,
+    seen: Arc<Mutex<Seen>>,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    consume_with(fd, node, modifiers, false, seen, stop)
+}
+
+/// [`consume`], asking for the cursor meta too when `cursor`.
+pub fn consume_with(
+    fd: Option<std::os::fd::OwnedFd>,
+    node: u32,
+    modifiers: Option<Vec<u64>>,
+    cursor: bool,
     seen: Arc<Mutex<Seen>>,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
@@ -293,7 +309,10 @@ pub fn consume(
                 }
                 // Ask for the header (timestamps) and damage, as
                 // GStreamer's pipewiresrc does.
-                let metas = victi_portal::pods::metas();
+                let mut metas = victi_portal::pods::metas();
+                if cursor {
+                    metas.push(victi_portal::pods::cursor_meta());
+                }
                 let mut params: Vec<&Pod> =
                     metas.iter().map(|b| Pod::from_bytes(b).unwrap()).collect();
                 let _ = stream.update_params(&mut params);
@@ -319,6 +338,25 @@ pub fn consume(
                     .find_meta::<spa::buffer::meta::MetaHeader>()
                     .map(|h| h.pts())
                     .unwrap_or(-1);
+                let cursor_meta = buffer
+                    .find_meta::<spa::buffer::meta::MetaCursor>()
+                    .filter(|c| c.id() != 0)
+                    .map(|c| {
+                        let p = c.position();
+                        let bitmap = c.bitmap().and_then(|b| {
+                            let raw = b.as_raw();
+                            (raw.offset != 0).then_some((raw.size.width, raw.size.height))
+                        });
+                        ((p.x, p.y), bitmap)
+                    });
+                let empty = buffer.datas_mut().iter_mut().all(|d| d.chunk().size() == 0);
+                if let Some(c) = cursor_meta {
+                    let mut s = seen_f.lock().unwrap();
+                    s.cursors.push(c);
+                    if empty {
+                        s.cursor_only += 1;
+                    }
+                }
                 let datas = buffer.datas_mut();
                 if datas.is_empty() {
                     return;

@@ -474,15 +474,20 @@ fn restore_data_brings_the_choice_back() {
     });
 }
 
+/// The shell's view; its properties read fresh each time (a cached one
+/// follows PropertiesChanged, which may come after the read).
 async fn captures_proxy(f: &Fixture) -> zbus::Proxy<'static> {
-    zbus::Proxy::new(
-        &f.client,
-        BUS_NAME,
-        "/org/victi/portal",
-        "org.victi.portal.Captures1",
-    )
-    .await
-    .unwrap()
+    zbus::proxy::Builder::new(&f.client)
+        .destination(BUS_NAME)
+        .unwrap()
+        .path("/org/victi/portal")
+        .unwrap()
+        .interface("org.victi.portal.Captures1")
+        .unwrap()
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+        .unwrap()
 }
 
 type SessionEntry = (zbus::zvariant::OwnedObjectPath, HashMap<String, OwnedValue>);

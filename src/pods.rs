@@ -281,6 +281,36 @@ pub fn buffers(plan: &BufferPlan) -> Vec<u8> {
 pub const MAX_DAMAGE_REGIONS: usize = 16;
 
 /// The `Meta` params: a header (timestamps, sequence) and video damage.
+/// The largest cursor image the cursor meta carries, a side.
+pub const CURSOR_MAX: u32 = 64;
+
+/// The cursor meta's size: the cursor, its bitmap's header, and a
+/// [`CURSOR_MAX`]² RGBA image.
+pub fn cursor_meta_size() -> usize {
+    std::mem::size_of::<spa_sys::spa_meta_cursor>()
+        + std::mem::size_of::<spa_sys::spa_meta_bitmap>()
+        + (CURSOR_MAX * CURSOR_MAX * 4) as usize
+}
+
+/// `SPA_META_Cursor` (cursor mode "metadata"): the pointer's position and
+/// image in each buffer.
+pub fn cursor_meta() -> Vec<u8> {
+    serialize(Object {
+        type_: spa_sys::SPA_TYPE_OBJECT_ParamMeta,
+        id: spa_sys::SPA_PARAM_Meta,
+        properties: vec![
+            prop(
+                spa_sys::SPA_PARAM_META_type,
+                Value::Id(Id(spa_sys::SPA_META_Cursor)),
+            ),
+            prop(
+                spa_sys::SPA_PARAM_META_size,
+                Value::Int(cursor_meta_size() as i32),
+            ),
+        ],
+    })
+}
+
 pub fn metas() -> Vec<Vec<u8>> {
     let header = serialize(Object {
         type_: spa_sys::SPA_TYPE_OBJECT_ParamMeta,
@@ -443,5 +473,8 @@ mod tests {
             }
         }
         assert_eq!(metas().len(), 2);
+        let cursor = cursor_meta();
+        assert!(Pod::from_bytes(&cursor).is_some());
+        assert_eq!(cursor_meta_size(), 28 + 20 + 64 * 64 * 4);
     }
 }

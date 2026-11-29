@@ -119,8 +119,7 @@ impl Backend for LimenBackend {
     }
 
     fn cursor_modes(&self) -> u32 {
-        // Metadata (the cursor as stream metadata) is not done yet.
-        cursor_modes::HIDDEN | cursor_modes::EMBEDDED
+        cursor_modes::HIDDEN | cursor_modes::EMBEDDED | cursor_modes::METADATA
     }
 
     fn sources(&self) -> BoxFuture<anyhow::Result<Vec<SourceInfo>>> {
@@ -144,6 +143,7 @@ impl Backend for LimenBackend {
             capture,
             source,
             paint_cursors: cursor_mode == cursor_modes::EMBEDDED,
+            cursor_meta: cursor_mode == cursor_modes::METADATA,
             started: tx,
             closed,
         });

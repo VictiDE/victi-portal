@@ -44,8 +44,8 @@ use pipewire_sys as pw_sys;
 use crate::{
     alloc::{Allocated, DmabufAllocator},
     capture::{
-        BufferMemory, BufferSpec, CaptureClient, FailReason, FrameInfo, FrameResult, SessionEvent,
-        SessionId, memfd,
+        BufferMemory, BufferSpec, CaptureClient, CursorEvent, FailReason, FrameInfo, FrameResult,
+        SessionEvent, SessionId, memfd,
     },
     negotiate::{Constraints, Negotiator, Step, dmabuf_plan, shm_plan},
     pods,
@@ -77,6 +77,8 @@ pub struct StreamRequest {
     pub capture: CaptureClient,
     pub source: SourceInfo,
     pub paint_cursors: bool,
+    /// The pointer as metadata (`SPA_META_Cursor`): cursor mode 4.
+    pub cursor_meta: bool,
     /// Answered once the stream has a node id (or failed).
     pub started: oneshot::Sender<Result<StreamStarted, String>>,
     /// Called when the stream ends without being asked to (the source went
@@ -96,6 +98,14 @@ enum Command {
         stream: u64,
         session: SessionId,
         buffer: u64,
+        result: FrameResult,
+    },
+    Cursor {
+        stream: u64,
+        event: CursorEvent,
+    },
+    CursorFrame {
+        stream: u64,
         result: FrameResult,
     },
     Kick,
@@ -283,8 +293,36 @@ impl Slot {
     }
 }
 
+/// The pointer, for the cursor meta.
+struct CursorMeta {
+    /// The cursor session and its image's session.
+    id: u64,
+    image: SessionId,
+    visible: bool,
+    /// The hotspot in the source's pixels, and in the image.
+    position: (i32, i32),
+    hotspot: (i32, i32),
+    /// The image: size and premultiplied RGBA.
+    bitmap: Option<((u32, u32), Vec<u8>)>,
+    /// The image's shared memory: buffer id, memfd, size, stride, format.
+    buffer: Option<CursorBuffer>,
+    capturing: bool,
+    /// Changed since a buffer last carried it.
+    dirty: bool,
+    last_sent: Option<Instant>,
+}
+
+struct CursorBuffer {
+    id: u64,
+    fd: OwnedFd,
+    size: (u32, u32),
+    stride: u32,
+    format: crate::format::PixelFormat,
+}
+
 struct StreamData {
     capture: CaptureClient,
+    cursor: Option<CursorMeta>,
     session: SessionId,
     paint_cursors: bool,
     /// A format was agreed on before (the next one needs a new session).
@@ -405,9 +443,29 @@ impl Ctx {
                     &request.source,
                     request.paint_cursors,
                 );
+                let cursor = request.cursor_meta.then(|| {
+                    let tx = self.tx.clone();
+                    let (cursor_id, image) =
+                        request.capture.open_cursor(&request.source, move |event| {
+                            let _ = tx.send(Command::Cursor { stream: id, event });
+                        });
+                    CursorMeta {
+                        id: cursor_id,
+                        image,
+                        visible: false,
+                        position: (0, 0),
+                        hotspot: (0, 0),
+                        bitmap: None,
+                        buffer: None,
+                        capturing: false,
+                        dirty: true,
+                        last_sent: None,
+                    }
+                });
                 let entry = Entry {
                     data: RefCell::new(StreamData {
                         capture: request.capture,
+                        cursor,
                         session,
                         paint_cursors: request.paint_cursors,
                         negotiated: false,
@@ -457,10 +515,13 @@ impl Ctx {
                 buffer,
                 result,
             } => self.frame(stream, session, buffer, result),
+            Command::Cursor { stream, event } => self.cursor_event(stream, event),
+            Command::CursorFrame { stream, result } => self.cursor_frame(stream, result),
             Command::Kick => {
                 let ids: Vec<u64> = self.streams.borrow().keys().copied().collect();
                 for id in ids {
                     self.kick(id);
+                    self.kick_cursor(id);
                 }
             }
         }
@@ -735,6 +796,9 @@ impl Ctx {
         }
         let mut bytes = vec![pods::buffers(&plan)];
         bytes.extend(pods::metas());
+        if entry.data.borrow().cursor.is_some() {
+            bytes.push(pods::cursor_meta());
+        }
         let mut params: Vec<&libspa::pod::Pod> = bytes.iter().map(|b| pods::as_pod(b)).collect();
         if let Err(err) = stream.update_params(&mut params) {
             tracing::error!("setting the buffer params: {err}");
@@ -995,6 +1059,12 @@ impl Ctx {
                 let size = d.negotiator.as_ref().map(|n| n.size()).unwrap_or_default();
                 // SAFETY: the buffer was dequeued by us and is not queued.
                 unsafe { fill(raw, &info, d.seq, size) };
+                if let Some(c) = d.cursor.as_mut() {
+                    // SAFETY: as above.
+                    unsafe { fill_cursor(raw, c) };
+                    c.dirty = false;
+                    c.last_sent = Some(Instant::now());
+                }
                 d.last_frame = Some(Instant::now());
             }
             FrameResult::Failed(reason) => {
@@ -1054,20 +1124,182 @@ impl Ctx {
         }
     }
 
+    /// What the cursor session said.
+    fn cursor_event(&self, id: u64, event: CursorEvent) {
+        let Some(entry) = self.entry(id) else {
+            return;
+        };
+        {
+            let mut d = entry.data.borrow_mut();
+            let capture = d.capture.clone();
+            let Some(c) = d.cursor.as_mut() else {
+                return;
+            };
+            match event {
+                CursorEvent::Enter => c.visible = true,
+                CursorEvent::Leave => c.visible = false,
+                CursorEvent::Position(x, y) => c.position = (x, y),
+                CursorEvent::Hotspot(x, y) => c.hotspot = (x, y),
+                CursorEvent::Image(SessionEvent::Constraints(k)) => {
+                    // A buffer for the image, then one frame of it.
+                    let Some(format) = crate::format::PixelFormat::ALL
+                        .into_iter()
+                        .find(|f| k.shm.contains(f))
+                    else {
+                        return;
+                    };
+                    let (w, h) = k.size;
+                    if w == 0 || h == 0 || c.capturing {
+                        return;
+                    }
+                    if let Some(old) = c.buffer.take() {
+                        capture.remove_buffer(c.image, old.id);
+                    }
+                    let stride = w * 4;
+                    let Ok(fd) = memfd(u64::from(stride * h)) else {
+                        return;
+                    };
+                    let Ok(copy) = fd.try_clone() else { return };
+                    let buffer = capture.next_id();
+                    capture.add_buffer(
+                        c.image,
+                        buffer,
+                        BufferSpec {
+                            size: (w, h),
+                            format,
+                            memory: BufferMemory::Shm {
+                                fd: copy,
+                                offset: 0,
+                                stride,
+                                pool_size: stride * h,
+                            },
+                        },
+                    );
+                    c.buffer = Some(CursorBuffer {
+                        id: buffer,
+                        fd,
+                        size: (w, h),
+                        stride,
+                        format,
+                    });
+                    c.capturing = true;
+                    let tx = self.tx.clone();
+                    capture.capture(c.image, buffer, move |result| {
+                        let _ = tx.send(Command::CursorFrame { stream: id, result });
+                    });
+                    return;
+                }
+                CursorEvent::Image(SessionEvent::Stopped) => return,
+            }
+            c.dirty = true;
+        }
+        self.kick_cursor(id);
+    }
+
+    /// The cursor's image came.
+    fn cursor_frame(&self, id: u64, result: FrameResult) {
+        let Some(entry) = self.entry(id) else {
+            return;
+        };
+        {
+            let mut d = entry.data.borrow_mut();
+            let Some(c) = d.cursor.as_mut() else {
+                return;
+            };
+            c.capturing = false;
+            let FrameResult::Ready(_) = result else {
+                return;
+            };
+            let Some(b) = &c.buffer else {
+                return;
+            };
+            let mut data = vec![0u8; (b.stride * b.size.1) as usize];
+            if rustix::io::pread(&b.fd, &mut data, 0).is_err() {
+                return;
+            }
+            // ARGB8888 is premultiplied: kept so, in RGBA order.
+            let Ok(image) =
+                crate::image::RgbaImage::from_rows(b.format, &data, b.stride as usize, b.size)
+            else {
+                return;
+            };
+            tracing::debug!(stream = id, size = ?b.size, "the cursor's image");
+            c.bitmap = Some((b.size, image.pixels));
+            c.dirty = true;
+        }
+        self.kick_cursor(id);
+    }
+
+    /// Sends the pointer alone, in a buffer with no picture (its chunks are
+    /// empty), when it changed and no frame carried it: what browsers and
+    /// OBS read as "the cursor moved".
+    fn kick_cursor(&self, id: u64) {
+        let Some(entry) = self.entry(id) else {
+            return;
+        };
+        let interval = Duration::from_secs_f64(1.0 / f64::from(self.settings.max_fps));
+        {
+            let d = entry.data.borrow();
+            let Some(c) = d.cursor.as_ref() else {
+                return;
+            };
+            if !d.streaming || !c.dirty || d.step.is_none() {
+                return;
+            }
+            if let Some(last) = c.last_sent
+                && last.elapsed() < interval
+            {
+                self.ticker.at(last + interval);
+                return;
+            }
+        }
+        let Some(stream) = entry.stream.borrow().clone() else {
+            return;
+        };
+        // SAFETY: the stream is connected; a dequeued buffer stays ours
+        // until queued again.
+        let raw = unsafe { stream.dequeue_raw_buffer() };
+        if raw.is_null() {
+            self.ticker.at(Instant::now() + Duration::from_millis(4));
+            return;
+        }
+        let mut d = entry.data.borrow_mut();
+        d.seq += 1;
+        let seq = d.seq;
+        let Some(c) = d.cursor.as_mut() else {
+            // SAFETY: as above.
+            unsafe { stream.queue_raw_buffer(raw) };
+            return;
+        };
+        // SAFETY: the buffer was dequeued by us and is not queued.
+        unsafe {
+            cursor_only(raw, seq);
+            fill_cursor(raw, c);
+        }
+        c.dirty = false;
+        c.last_sent = Some(Instant::now());
+        // SAFETY: the buffer is ours and goes back to the stream once.
+        unsafe { stream.queue_raw_buffer(raw) };
+    }
+
     fn close(&self, id: u64, notify: bool) {
         let Some(entry) = self.streams.borrow_mut().remove(&id) else {
             return;
         };
-        let (session, capture, started, closed) = {
+        let (session, capture, started, closed, cursor) = {
             let mut d = entry.data.borrow_mut();
             (
                 d.session,
                 d.capture.clone(),
                 d.started.take(),
                 d.closed.take(),
+                d.cursor.as_ref().map(|c| c.id),
             )
         };
         capture.close_session(session);
+        if let Some(c) = cursor {
+            capture.close_cursor(c);
+        }
         if let Some(stream) = entry.stream.borrow_mut().take() {
             let _ = stream.disconnect();
         }
@@ -1183,6 +1415,106 @@ unsafe fn fill(raw: *mut pw_sys::pw_buffer, info: &FrameInfo, seq: u64, size: (u
             // An empty region ends the list.
             unsafe {
                 (*regions.add(rects.len())).region = std::mem::zeroed();
+            }
+        }
+    }
+}
+
+/// A buffer with no picture: every chunk empty, the header's time now.
+unsafe fn cursor_only(raw: *mut pw_sys::pw_buffer, seq: u64) {
+    // SAFETY: the caller owns a dequeued buffer.
+    let spa = unsafe { &mut *(*raw).buffer };
+    for i in 0..spa.n_datas as usize {
+        let data = unsafe { &mut *spa.datas.add(i) };
+        if !data.chunk.is_null() {
+            let chunk = unsafe { &mut *data.chunk };
+            chunk.size = 0;
+            chunk.flags = 0;
+        }
+    }
+    let header = unsafe {
+        find_meta(
+            spa,
+            spa_sys::SPA_META_Header,
+            std::mem::size_of::<spa_sys::spa_meta_header>(),
+        )
+    } as *mut spa_sys::spa_meta_header;
+    if !header.is_null() {
+        unsafe {
+            (*header).flags = 0;
+            (*header).offset = 0;
+            (*header).pts = monotonic_ns() as i64;
+            (*header).dts_offset = 0;
+            (*header).seq = seq;
+        }
+    }
+    // No damage: nothing of the picture changed.
+    let region = std::mem::size_of::<spa_sys::spa_meta_region>();
+    let damage = unsafe { find_meta(spa, spa_sys::SPA_META_VideoDamage, region) };
+    if !damage.is_null() {
+        unsafe { (*(damage as *mut spa_sys::spa_meta_region)).region = std::mem::zeroed() };
+    }
+}
+
+/// Writes the pointer into the buffer's cursor meta, if it has one: its
+/// position, and its image (or an empty one while it is away from the
+/// source).
+unsafe fn fill_cursor(raw: *mut pw_sys::pw_buffer, c: &CursorMeta) {
+    // SAFETY: the caller owns a dequeued buffer.
+    let spa = unsafe { &mut *(*raw).buffer };
+    let head = std::mem::size_of::<spa_sys::spa_meta_cursor>();
+    let bitmap_head = std::mem::size_of::<spa_sys::spa_meta_bitmap>();
+    let found = (0..spa.n_metas as usize)
+        .map(|i| unsafe { &*spa.metas.add(i) })
+        .find(|m| m.type_ == spa_sys::SPA_META_Cursor && m.size as usize >= head + bitmap_head);
+    let Some(m) = found else {
+        return;
+    };
+    let (meta, capacity) = (m.data.cast::<u8>(), m.size as usize);
+    let cursor = meta as *mut spa_sys::spa_meta_cursor;
+    // SAFETY: the meta has room for both headers (checked above).
+    let bitmap = unsafe { meta.add(head) } as *mut spa_sys::spa_meta_bitmap;
+    unsafe {
+        (*cursor).id = 1;
+        (*cursor).flags = 0;
+        (*cursor).position = spa_sys::spa_point {
+            x: c.position.0,
+            y: c.position.1,
+        };
+        (*cursor).hotspot = spa_sys::spa_point {
+            x: c.hotspot.0,
+            y: c.hotspot.1,
+        };
+        (*cursor).bitmap_offset = head as u32;
+    }
+    let image = c
+        .bitmap
+        .as_ref()
+        .filter(|((w, h), _)| c.visible && head + bitmap_head + (*w * *h * 4) as usize <= capacity);
+    unsafe {
+        (*bitmap).format = spa_sys::SPA_VIDEO_FORMAT_RGBA;
+        match image {
+            Some(((w, h), pixels)) => {
+                (*bitmap).size = spa_sys::spa_rectangle {
+                    width: *w,
+                    height: *h,
+                };
+                (*bitmap).stride = (*w * 4) as i32;
+                (*bitmap).offset = bitmap_head as u32;
+                std::ptr::copy_nonoverlapping(
+                    pixels.as_ptr(),
+                    meta.add(head + bitmap_head),
+                    pixels.len(),
+                );
+            }
+            // Away from the source (or no image yet): no image, so none is drawn.
+            None => {
+                (*bitmap).size = spa_sys::spa_rectangle {
+                    width: 0,
+                    height: 0,
+                };
+                (*bitmap).stride = 0;
+                (*bitmap).offset = 0;
             }
         }
     }

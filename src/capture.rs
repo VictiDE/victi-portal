@@ -96,6 +96,21 @@ pub enum SessionEvent {
     Stopped,
 }
 
+/// What a pointer cursor session tells (`ext_image_copy_capture_cursor_session_v1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CursorEvent {
+    /// The pointer's image came over the source.
+    Enter,
+    /// It left the source.
+    Leave,
+    /// Where the hotspot is, in the source's buffer pixels.
+    Position(i32, i32),
+    /// Where the hotspot is in the cursor's image.
+    Hotspot(i32, i32),
+    /// The cursor image's own capture session (its constraints, its end).
+    Image(SessionEvent),
+}
+
 /// Metadata of a copied frame.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FrameInfo {
@@ -156,6 +171,7 @@ pub struct BufferSpec {
 }
 
 type EventSink = Box<dyn FnMut(SessionEvent) + Send>;
+type CursorSink = Arc<Mutex<Box<dyn FnMut(CursorEvent) + Send>>>;
 type FrameDone = Box<dyn FnOnce(FrameResult) + Send>;
 
 enum Command {
@@ -186,6 +202,13 @@ enum Command {
         timeout: Duration,
         done: PointerDone,
     },
+    OpenCursor {
+        id: u64,
+        image: SessionId,
+        source: SourceInfo,
+        events: CursorSink,
+    },
+    CloseCursor(u64),
     Stop,
 }
 
@@ -359,6 +382,32 @@ impl CaptureClient {
         });
     }
 
+    /// Follows the pointer over `source`: a cursor session, whose image is
+    /// captured through the session `.1` (constraints come to `events` as
+    /// [`CursorEvent::Image`]; buffers and captures as for any session).
+    /// Returns the cursor session's id (for [`Self::close_cursor`]) and the
+    /// image session's.
+    pub fn open_cursor(
+        &self,
+        source: &SourceInfo,
+        events: impl FnMut(CursorEvent) + Send + 'static,
+    ) -> (u64, SessionId) {
+        let id = self.next_id();
+        let image = self.next_id();
+        self.send(Command::OpenCursor {
+            id,
+            image,
+            source: source.clone(),
+            events: Arc::new(Mutex::new(Box::new(events))),
+        });
+        (id, image)
+    }
+
+    /// Ends a cursor session and its image's session.
+    pub fn close_cursor(&self, id: u64) {
+        self.send(Command::CloseCursor(id));
+    }
+
     /// Where the pointer's hot spot is in `source`'s buffer, if it is over
     /// it (a cursor session's `position`), waiting at most `timeout`.
     pub async fn pointer_position(
@@ -507,7 +556,9 @@ struct Buffer {
 }
 
 struct Session {
-    source: ExtImageCaptureSourceV1,
+    /// The source, unless the session is a cursor's image (the source is
+    /// the cursor session's).
+    source: Option<ExtImageCaptureSourceV1>,
     session: ExtImageCopyCaptureSessionV1,
     events: EventSink,
     pending: Constraints,
@@ -524,6 +575,14 @@ struct PendingFrame {
     frame: ExtImageCopyCaptureFrameV1,
     info: FrameInfo,
     done: Option<FrameDone>,
+}
+
+/// A cursor session followed for a stream (metadata cursor mode).
+struct CursorFollow {
+    source: ExtImageCaptureSourceV1,
+    cursor: ExtImageCopyCaptureCursorSessionV1,
+    image: SessionId,
+    events: CursorSink,
 }
 
 struct CursorWait {
@@ -554,6 +613,7 @@ struct State {
     sessions: HashMap<SessionId, Session>,
     frames: HashMap<u64, PendingFrame>,
     cursor_waits: HashMap<u64, CursorWait>,
+    cursors: HashMap<u64, CursorFollow>,
     next_key: u64,
 }
 
@@ -576,6 +636,7 @@ fn run(
         sessions: HashMap::new(),
         frames: HashMap::new(),
         cursor_waits: HashMap::new(),
+        cursors: HashMap::new(),
         next_key: 1,
     };
     // Globals, then their first events (output names, the toplevels).
@@ -690,14 +751,21 @@ fn run(
             done(None);
         }
     }
+    for (_, c) in state.cursors.drain() {
+        (c.events.lock().unwrap())(CursorEvent::Leave);
+    }
     // Commands sent from now on are dropped with their callbacks, which
     // the senders see as a closed channel.
     while let Ok(command) = rx.recv() {
         if matches!(command, Command::Stop) {
             return;
         }
-        if let Command::OpenSession { mut events, .. } = command {
-            events(SessionEvent::Stopped);
+        match command {
+            Command::OpenSession { mut events, .. } => events(SessionEvent::Stopped),
+            Command::OpenCursor { events, .. } => {
+                (events.lock().unwrap())(CursorEvent::Image(SessionEvent::Stopped))
+            }
+            _ => {}
         }
     }
 }
@@ -771,7 +839,7 @@ impl State {
                 self.sessions.insert(
                     id,
                     Session {
-                        source: capture_source,
+                        source: Some(capture_source),
                         session,
                         events,
                         pending: Constraints::default(),
@@ -801,7 +869,9 @@ impl State {
                         }
                     }
                     session.session.destroy();
-                    session.source.destroy();
+                    if let Some(source) = session.source {
+                        source.destroy();
+                    }
                 }
             }
             Command::AddBuffer {
@@ -832,6 +902,58 @@ impl State {
                 }
                 s.queued.push_back((buffer, done));
                 self.start_frame(session);
+            }
+            Command::OpenCursor {
+                id,
+                image,
+                source,
+                events,
+            } => {
+                let (Some(capture), Some(pointer)) =
+                    (self.globals.capture.clone(), self.globals.pointer.clone())
+                else {
+                    (events.lock().unwrap())(CursorEvent::Image(SessionEvent::Stopped));
+                    return;
+                };
+                let Some(capture_source) = self.create_source(&source) else {
+                    (events.lock().unwrap())(CursorEvent::Image(SessionEvent::Stopped));
+                    return;
+                };
+                let cursor =
+                    capture.create_pointer_cursor_session(&capture_source, &pointer, &self.qh, id);
+                let session = cursor.get_capture_session(&self.qh, image);
+                let image_events = Arc::clone(&events);
+                self.sessions.insert(
+                    image,
+                    Session {
+                        source: None,
+                        session,
+                        events: Box::new(move |e| {
+                            (image_events.lock().unwrap())(CursorEvent::Image(e))
+                        }),
+                        pending: Constraints::default(),
+                        buffers: HashMap::new(),
+                        frame: None,
+                        queued: VecDeque::new(),
+                        stopped: false,
+                    },
+                );
+                self.cursors.insert(
+                    id,
+                    CursorFollow {
+                        source: capture_source,
+                        cursor,
+                        image,
+                        events,
+                    },
+                );
+            }
+            Command::CloseCursor(id) => {
+                if let Some(c) = self.cursors.remove(&id) {
+                    self.handle(Command::CloseSession(c.image));
+                    c.cursor.destroy();
+                    c.source.destroy();
+                }
             }
             Command::PointerPosition {
                 source,
@@ -1331,9 +1453,24 @@ impl Dispatch<ExtImageCopyCaptureCursorSessionV1, u64> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let ext_image_copy_capture_cursor_session_v1::Event::Position { x, y } = event {
-            state.finish_cursor(*key, Some((x, y)));
+        use ext_image_copy_capture_cursor_session_v1::Event;
+        if state.cursor_waits.contains_key(key) {
+            if let Event::Position { x, y } = event {
+                state.finish_cursor(*key, Some((x, y)));
+            }
+            return;
         }
+        let Some(c) = state.cursors.get(key) else {
+            return;
+        };
+        let e = match event {
+            Event::Enter => CursorEvent::Enter,
+            Event::Leave => CursorEvent::Leave,
+            Event::Position { x, y } => CursorEvent::Position(x, y),
+            Event::Hotspot { x, y } => CursorEvent::Hotspot(x, y),
+            _ => return,
+        };
+        (c.events.lock().unwrap())(e);
     }
 }
 

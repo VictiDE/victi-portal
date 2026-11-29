@@ -233,7 +233,7 @@ fn applications_cast_through_xdg_desktop_portal() {
             let types: u32 = proxy.get_property("AvailableSourceTypes").await.unwrap();
             let cursors: u32 = proxy.get_property("AvailableCursorModes").await.unwrap();
             eprintln!("frontend: source types {types}, cursor modes {cursors}");
-            assert_eq!((types, cursors), (3, 3));
+            assert_eq!((types, cursors), (3, 7), "hidden, embedded and metadata");
 
             let (code, results) = request(
                 &client,
