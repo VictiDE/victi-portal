@@ -18,7 +18,7 @@
 //                        output K, at px.K py.K
 //   loupe                the loupe's side, logical pixels
 //   swatch_r/g/b         the colour under the point, 0 to 1; text hex
-//   hint.K               the hints show on output K
+//   hint.K               the hints show on output K; text asker, who asks
 //
 // High contrast: the dimming is darker and the area's edge is the text
 // colour. Keyboard: victi-portal's (arrows, Space, Enter, Escape).
@@ -40,6 +40,8 @@ scene Select {
     fact swatch_g = 0
     fact swatch_b = 0
     text hex = "#000000"
+    // Who asks (the application's id, plain text).
+    text asker = "An application"
     repeat k in 0..4 {
         fact ow.$k = 0
         fact oh.$k = 0
@@ -139,7 +141,7 @@ scene Select {
                 row hint_row.$k {
                     at: space_3, 16
                     anchor: left middle
-                    text if(mode == area, "Drag to select an area · arrows and Space with the keyboard · Enter takes it · Escape cancels", "Click to pick a colour · arrows move · Enter picks · Escape cancels") {
+                    text if(mode == area, "{asker} asks for a screenshot of an area · Drag to select it (arrows and Space with the keyboard) · Enter takes it · Escape cancels", "{asker} asks for a colour on the screen · Click to pick it (arrows move, Enter picks) · Escape cancels") {
                         size: size_small
                         color: fg
                         family: font

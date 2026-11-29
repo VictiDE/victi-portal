@@ -364,12 +364,42 @@ impl Drop for PictureDir {
     }
 }
 
-/// Who asks, for the dialogs' words: the app id, or "An application".
-fn who(app_id: &str) -> String {
-    if app_id.is_empty() {
+/// Who asks, for the dialogs' words: the app id (as xdg-desktop-portal
+/// gives it: the sandbox's, or empty for an unsandboxed program) as plain
+/// text, without control characters and at most 64 characters long, or
+/// "An application".
+pub fn who(app_id: &str) -> String {
+    let clean: String = app_id
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    if clean.trim().is_empty() {
         "An application".into()
     } else {
-        app_id.to_string()
+        clean
+    }
+}
+
+/// How long a dialog is on screen before it takes a confirmation: keys or
+/// clicks meant for the application that asked cannot confirm it.
+const ARM: Duration = Duration::from_millis(500);
+
+/// When the dialog's first frame was shown, to arm it [`ARM`] after.
+struct Arming(Option<Instant>);
+
+impl Arming {
+    fn new() -> Self {
+        Self(None)
+    }
+
+    /// Whether a confirmation counts now; `shown` is whether the dialog's
+    /// frame has been handed to the compositor.
+    fn armed(&mut self, shown: bool) -> bool {
+        if self.0.is_none() && shown {
+            self.0 = Some(Instant::now());
+        }
+        self.0.is_some_and(|t| t.elapsed() >= ARM)
     }
 }
 
@@ -585,6 +615,7 @@ fn run_sources(
     }
     let mut next_refresh = Instant::now() + Duration::from_secs(1);
 
+    let mut arming = Arming::new();
     let outcome = loop {
         if ctx.cancel.is_cancelled() {
             break None;
@@ -677,9 +708,14 @@ fn run_sources(
                 }
             }
         }
+        let shown = sheet.as_ref().is_some_and(|s| s.presented().is_some());
+        let armed = arming.armed(shown);
         match decided {
             Some(sources::Outcome::Cancel) => break None,
-            Some(sources::Outcome::Confirm(choice)) => break Some(Picked { choice }),
+            Some(sources::Outcome::Confirm(choice)) if armed => break Some(Picked { choice }),
+            Some(sources::Outcome::Confirm(_)) => {
+                tracing::info!("a confirmation before the picker was shown long enough: ignored")
+            }
             _ => {}
         }
         show_sources(&mut stage, &dialog, &mut pictures, scale);
@@ -701,6 +737,7 @@ fn run_select(
     ctx: &Ctx,
     frozen: &[(SourceInfo, RgbaImage)],
     mode: Mode,
+    app_id: &str,
 ) -> anyhow::Result<Option<select::Outcome>> {
     anyhow::ensure!(!frozen.is_empty(), "there is no output to choose on");
     let appearance = ctx.appearance();
@@ -772,6 +809,8 @@ fn run_select(
         }
     }
     stage.fact("hint.0", true);
+    stage.text("asker", &who(app_id));
+    let mut arming = Arming::new();
     let mut sel = Select::new(mode, frames.clone());
     overlay.set_cursor(Shape::Crosshair as u32);
     let mut loupe_pics: Vec<Picture> = Vec::new();
@@ -831,9 +870,14 @@ fn run_select(
             }
         }
         let _ = stage.drain()?;
+        let shown = sheets.first().is_some_and(|s| s.presented().is_some());
+        let armed = arming.armed(shown);
         if let Some(d) = decided {
             match d {
                 select::Outcome::Cancel => break None,
+                select::Outcome::Area(..) | select::Outcome::Point(..) if !armed => {
+                    tracing::info!("a choice before the overlay was shown long enough: ignored")
+                }
                 select::Outcome::Area(slot, rect) => {
                     break Some(select::Outcome::Area(placed[slot].0, rect));
                 }
@@ -1025,6 +1069,7 @@ fn run_access(ctx: &Ctx, q: &AccessQuestion) -> anyhow::Result<Option<access::Ou
         size,
         scale,
     )?;
+    let mut arming = Arming::new();
     let outcome = loop {
         if ctx.cancel.is_cancelled() {
             break None;
@@ -1080,8 +1125,13 @@ fn run_access(ctx: &Ctx, q: &AccessQuestion) -> anyhow::Result<Option<access::Ou
                 _ => {}
             }
         }
-        if let Some(d) = decided {
-            break Some(d);
+        let armed = arming.armed(sheet.presented().is_some());
+        match decided {
+            Some(access::Outcome::Grant(_)) if !armed => {
+                tracing::info!("a grant before the dialog was shown long enough: ignored")
+            }
+            Some(d) => break Some(d),
+            None => {}
         }
         show(&mut stage, &dialog);
     };
@@ -1269,7 +1319,7 @@ impl Ui for ScenePicker {
                 true
             };
             debug_assert!(region);
-            match run_select(&ctx, &frozen, Mode::Area)? {
+            match run_select(&ctx, &frozen, Mode::Area, &q.app_id)? {
                 Some(select::Outcome::Area(i, (x, y, w, h))) => {
                     Ok(Some(frozen[i].1.crop(x, y, w, h)))
                 }
@@ -1280,7 +1330,7 @@ impl Ui for ScenePicker {
 
     fn pick_color(
         &self,
-        _app_id: String,
+        app_id: String,
         cancel: Cancel,
     ) -> BoxFuture<anyhow::Result<Option<[f64; 3]>>> {
         self.spawn(cancel, move |ctx| {
@@ -1291,7 +1341,7 @@ impl Ui for ScenePicker {
                 .filter(|s| s.kind == SourceKind::Output)
                 .collect();
             let frozen = ctx.freeze(&capture, &outputs);
-            match run_select(&ctx, &frozen, Mode::Point)? {
+            match run_select(&ctx, &frozen, Mode::Point, &app_id)? {
                 Some(select::Outcome::Point(i, (x, y))) => Ok(Some(srgb(frozen[i].1.pixel(x, y)))),
                 _ => Ok(None),
             }
