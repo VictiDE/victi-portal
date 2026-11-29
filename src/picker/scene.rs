@@ -325,25 +325,20 @@ fn empty_pipe(fd: &OwnedFd) {
     while matches!(rustix::io::read(fd, &mut buf), Ok(n) if n > 0) {}
 }
 
-/// A private folder for the dialog's pictures, removed with it.
+/// A private folder for the dialog's pictures (frames of the screen),
+/// removed with it.
 struct PictureDir(PathBuf);
 
 impl PictureDir {
+    /// A new folder `victi-portal-UID-XXXXXX`, made as new and 0700 (as
+    /// `mkdtemp`), in the runtime directory if that is the user's alone,
+    /// else in `/tmp`. Never a name made before by someone else: a folder or
+    /// a link another local user planted under a guessable name would get
+    /// the pictures.
     fn new() -> anyhow::Result<Self> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static N: AtomicU64 = AtomicU64::new(0);
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let dir = base.join(format!(
-            "victi-portal-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        Ok(Self(dir))
+        let base = private_runtime_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
+        let prefix = format!("victi-portal-{}", euid());
+        Ok(Self(new_private_dir(&base, &prefix)?))
     }
 
     /// Writes `image` as `name.png` (a new file then renamed into place, so
@@ -356,6 +351,56 @@ impl PictureDir {
         std::fs::rename(&tmp, &path)?;
         Ok(format!("{}?{version}", path.display()))
     }
+}
+
+fn euid() -> u32 {
+    // SAFETY: geteuid cannot fail and touches nothing.
+    unsafe { libc::geteuid() }
+}
+
+/// `$XDG_RUNTIME_DIR` if it is a folder of this user's that nobody else may enter.
+fn private_runtime_dir() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty())?);
+    let m = std::fs::metadata(&dir).ok()?;
+    (dir.is_absolute() && is_private(&m)).then_some(dir)
+}
+
+/// A folder, not a link, of this user's, closed to everyone else.
+fn is_private(m: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    m.is_dir() && !m.file_type().is_symlink() && m.uid() == euid() && m.mode() & 0o077 == 0
+}
+
+/// `BASE/PREFIX-XXXXXX`, created here (a name already taken is never
+/// used), 0700, and checked to be what was made.
+fn new_private_dir(base: &Path, prefix: &str) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    for _ in 0..64 {
+        let mut bytes = [0u8; 6];
+        rustix::rand::getrandom(&mut bytes, rustix::rand::GetRandomFlags::empty())?;
+        let suffix: String = bytes
+            .iter()
+            .map(|b| char::from(b"abcdefghijklmnopqrstuvwxyz0123456789"[usize::from(*b) % 36]))
+            .collect();
+        let dir = base.join(format!("{prefix}-{suffix}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                let m = std::fs::symlink_metadata(&dir)?;
+                anyhow::ensure!(
+                    is_private(&m),
+                    "{} is not a folder of ours alone",
+                    dir.display()
+                );
+                return Ok(dir);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
+        }
+    }
+    anyhow::bail!(
+        "no new folder {prefix}-XXXXXX could be made in {}",
+        base.display()
+    )
 }
 
 impl Drop for PictureDir {
@@ -1378,6 +1423,40 @@ impl Ui for ScenePicker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pictures_folder_is_new_and_ours_alone() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base =
+            std::env::temp_dir().join(format!("victi-portal-pictures-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir(&base).unwrap();
+        let a = new_private_dir(&base, "victi-portal-1").unwrap();
+        let b = new_private_dir(&base, "victi-portal-1").unwrap();
+        assert_ne!(a, b);
+        for d in [&a, &b] {
+            let m = std::fs::symlink_metadata(d).unwrap();
+            assert!(m.is_dir() && m.mode() & 0o777 == 0o700, "{:o}", m.mode());
+            assert!(
+                d.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("victi-portal-1-")
+            );
+        }
+        // A folder that others may enter, or a link, is not private.
+        let open = base.join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!is_private(&std::fs::metadata(&open).unwrap()));
+        std::os::unix::fs::symlink(&a, base.join("link")).unwrap();
+        assert!(!is_private(
+            &std::fs::symlink_metadata(base.join("link")).unwrap()
+        ));
+        assert!(is_private(&std::fs::metadata(&a).unwrap()));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn the_scenes_are_looked_for_in_order() {
