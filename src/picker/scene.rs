@@ -29,19 +29,20 @@ use std::{
 
 use anyhow::Context;
 use futures_channel::oneshot;
-use pleamar::embed::{Event, Events, Host, IconOf, Instance, Options, Scene, Sheet, View};
+use pleamar::embed::{
+    Event, Events, Host, IconOf, Instance, KeyState, Options, Scene, Sheet, Typed, View,
+};
 use victi_config::Appearance;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_protocols::wp::{
     cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape,
     viewporter::client::wp_viewport::WpViewport,
 };
-use xkbcommon::xkb::keysyms;
 
 use super::{
     AccessAnswer, AccessQuestion, Cancel, CastAnswer, CastQuestion, ShotQuestion, Ui, access,
     loupe,
-    overlay::{Input, KeyPress, Overlay, Picture},
+    overlay::{Input, KeyboardEvent, Overlay, Picture},
     select::{self, Frame, Mode, Select},
     sources::{self, Dialog, Entry, Press, Setup, Tab},
     srgb, theme,
@@ -300,6 +301,133 @@ impl Stage {
     }
 }
 
+/// A pressed key, as scaena made it from the seat's keymap: its xkb name
+/// (`Tab`, `ISO_Left_Tab`, `Return`, `a`) and the modifiers in effect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KeyPress {
+    name: String,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+}
+
+impl KeyPress {
+    fn of(t: &Typed) -> Self {
+        Self {
+            name: t.name.clone(),
+            shift: t.mods.shift,
+            ctrl: t.mods.ctrl,
+            alt: t.mods.alt,
+        }
+    }
+}
+
+/// Keys that repeat while held: moving, not deciding.
+fn repeats(name: &str) -> bool {
+    matches!(
+        name,
+        "Left" | "Right" | "Up" | "Down" | "Tab" | "ISO_Left_Tab"
+    )
+}
+
+/// The seat's keyboard for one dialog: the overlay's `wl_keyboard` events
+/// handed to the scene's host (its keymap, modifiers and repeat), each key
+/// given to the sheet with the keyboard (`Sheet::key_event`), which makes
+/// its keysym and composed text and passes it to the scene; what it was
+/// comes back here as a [`KeyPress`]. Moving keys repeat while held.
+#[derive(Default)]
+struct Keyboard {
+    /// Keys a second and the delay before they repeat (ms), as said.
+    repeat_info: Option<(i32, i32)>,
+    /// The key held, and when it repeats next.
+    held: Option<(u32, Instant)>,
+}
+
+impl Keyboard {
+    /// When a held key repeats next.
+    fn next(&self) -> Option<Instant> {
+        self.held.map(|(_, at)| at)
+    }
+
+    /// The overlay's keyboard events since the last call, and a held key's
+    /// repeats: the keys pressed, in order.
+    fn take(
+        &mut self,
+        overlay: &mut Overlay,
+        stage: &Stage,
+        sheet: Option<&Sheet>,
+    ) -> Vec<KeyPress> {
+        let mut out = Vec::new();
+        let translate = |code, state| match sheet {
+            Some(s) => s.key_event(code, state),
+            None => stage.host.keys().translate(code, state),
+        };
+        for event in overlay.take_keyboard() {
+            match event {
+                KeyboardEvent::Keymap(fd, size) => {
+                    if let Err(e) = stage.host.keymap(fd, size) {
+                        tracing::warn!("the compositor's keymap cannot be read: {e}");
+                    }
+                }
+                KeyboardEvent::Modifiers([d, l, k, g]) => stage.host.modifiers(d, l, k, g),
+                KeyboardEvent::Repeat(rate, delay) => {
+                    stage.host.repeat_info(rate, delay);
+                    self.repeat_info = Some((rate, delay));
+                }
+                KeyboardEvent::Focus(has) => {
+                    if let Some(s) = sheet {
+                        stage.instance.keyboard_focus(s, has);
+                    }
+                    if !has {
+                        self.held = None;
+                    }
+                }
+                KeyboardEvent::Key(code, true) => {
+                    let Some(t) = translate(code, KeyState::Pressed) else {
+                        continue;
+                    };
+                    let key = KeyPress::of(&t);
+                    let (rate, delay) = self.repeat_info.unwrap_or((25, 600));
+                    self.held = (repeats(&key.name) && rate > 0).then(|| {
+                        (
+                            code,
+                            Instant::now() + Duration::from_millis(delay.max(0) as u64),
+                        )
+                    });
+                    out.push(key);
+                }
+                KeyboardEvent::Key(code, false) => {
+                    let _ = translate(code, KeyState::Released);
+                    if self.held.is_some_and(|(c, _)| c == code) {
+                        self.held = None;
+                    }
+                }
+            }
+        }
+        let now = Instant::now();
+        if let Some((code, at)) = &mut self.held
+            && *at <= now
+        {
+            let rate = self.repeat_info.map_or(25, |r| r.0).max(1);
+            *at = now + Duration::from_millis((1000 / rate) as u64);
+            // Only translated: the scene repeats a key it was given itself.
+            if let Some(t) = translate(*code, KeyState::Repeated) {
+                out.push(KeyPress::of(&t));
+            }
+        }
+        out
+    }
+
+    /// How long a dialog's loop may wait: at most `timeout`, less when a
+    /// held key repeats sooner.
+    fn wait(&self, timeout: Duration) -> Duration {
+        match self.next() {
+            Some(at) => timeout.min(at.saturating_duration_since(Instant::now())),
+            None => timeout,
+        }
+    }
+}
+
 /// Hands pointer input over to the scene and the cursor it asks for back.
 fn forward_pointer(stage: &Stage, sheet: &Sheet, input: &Input) {
     match *input {
@@ -463,26 +591,57 @@ struct Picked {
 
 fn sources_key(k: &KeyPress) -> Option<sources::Key> {
     use sources::Key;
-    Some(match k.sym {
-        keysyms::KEY_Escape => Key::Escape,
-        keysyms::KEY_Return | keysyms::KEY_KP_Enter | keysyms::KEY_ISO_Enter => Key::Enter,
-        keysyms::KEY_space => Key::Space,
-        keysyms::KEY_Tab if k.ctrl && k.shift => Key::PrevTab,
-        keysyms::KEY_ISO_Left_Tab if k.ctrl => Key::PrevTab,
-        keysyms::KEY_Tab if k.ctrl => Key::NextTab,
-        keysyms::KEY_Tab if k.shift => Key::BackTab,
-        keysyms::KEY_ISO_Left_Tab => Key::BackTab,
-        keysyms::KEY_Tab => Key::Tab,
-        keysyms::KEY_Page_Up | keysyms::KEY_KP_Page_Up if k.ctrl => Key::PrevTab,
-        keysyms::KEY_Page_Down | keysyms::KEY_KP_Page_Down if k.ctrl => Key::NextTab,
-        keysyms::KEY_Page_Up | keysyms::KEY_KP_Page_Up => Key::PageUp,
-        keysyms::KEY_Page_Down | keysyms::KEY_KP_Page_Down => Key::PageDown,
-        keysyms::KEY_Left | keysyms::KEY_KP_Left => Key::Left,
-        keysyms::KEY_Right | keysyms::KEY_KP_Right => Key::Right,
-        keysyms::KEY_Up | keysyms::KEY_KP_Up => Key::Up,
-        keysyms::KEY_Down | keysyms::KEY_KP_Down => Key::Down,
-        keysyms::KEY_Home | keysyms::KEY_KP_Home => Key::Home,
-        keysyms::KEY_End | keysyms::KEY_KP_End => Key::End,
+    Some(match k.name.as_str() {
+        "Escape" => Key::Escape,
+        "Return" | "KP_Enter" | "ISO_Enter" => Key::Enter,
+        "space" => Key::Space,
+        "Tab" if k.ctrl && k.shift => Key::PrevTab,
+        "ISO_Left_Tab" if k.ctrl => Key::PrevTab,
+        "Tab" if k.ctrl => Key::NextTab,
+        "Tab" if k.shift => Key::BackTab,
+        "ISO_Left_Tab" => Key::BackTab,
+        "Tab" => Key::Tab,
+        "Page_Up" | "KP_Page_Up" | "Prior" | "KP_Prior" if k.ctrl => Key::PrevTab,
+        "Page_Down" | "KP_Page_Down" | "Next" | "KP_Next" if k.ctrl => Key::NextTab,
+        "Page_Up" | "KP_Page_Up" | "Prior" | "KP_Prior" => Key::PageUp,
+        "Page_Down" | "KP_Page_Down" | "Next" | "KP_Next" => Key::PageDown,
+        "Left" | "KP_Left" => Key::Left,
+        "Right" | "KP_Right" => Key::Right,
+        "Up" | "KP_Up" => Key::Up,
+        "Down" | "KP_Down" => Key::Down,
+        "Home" | "KP_Home" => Key::Home,
+        "End" | "KP_End" => Key::End,
+        _ => return None,
+    })
+}
+
+/// The select overlay's keys.
+fn select_key(k: &KeyPress) -> Option<select::Key> {
+    Some(match k.name.as_str() {
+        "Escape" => select::Key::Escape,
+        "Return" | "KP_Enter" => select::Key::Enter,
+        "space" => select::Key::Space,
+        "Left" | "KP_Left" => select::Key::Left,
+        "Right" | "KP_Right" => select::Key::Right,
+        "Up" | "KP_Up" => select::Key::Up,
+        "Down" | "KP_Down" => select::Key::Down,
+        _ => return None,
+    })
+}
+
+/// The Access dialog's keys.
+fn access_key(k: &KeyPress) -> Option<access::Key> {
+    Some(match k.name.as_str() {
+        "Escape" => access::Key::Escape,
+        "Return" | "KP_Enter" => access::Key::Enter,
+        "space" => access::Key::Space,
+        "Tab" if k.shift => access::Key::BackTab,
+        "ISO_Left_Tab" => access::Key::BackTab,
+        "Tab" => access::Key::Tab,
+        "Left" => access::Key::Left,
+        "Right" => access::Key::Right,
+        "Up" => access::Key::Up,
+        "Down" => access::Key::Down,
         _ => return None,
     })
 }
@@ -660,26 +819,27 @@ fn run_sources(
     }
     let mut next_refresh = Instant::now() + Duration::from_secs(1);
 
+    let mut keyboard = Keyboard::default();
     let mut arming = Arming::new();
     let outcome = loop {
         if ctx.cancel.is_cancelled() {
             break None;
         }
         let inputs = overlay.pump(
-            Duration::from_millis(100),
+            keyboard.wait(Duration::from_millis(100)),
             &[stage.events_fd(), wake_r.as_raw_fd()],
         )?;
         let mut decided = None;
+        for k in keyboard.take(&mut overlay, &stage, sheet.as_ref()) {
+            if let Some(key) = sources_key(&k) {
+                match dialog.key(key) {
+                    sources::Outcome::Continue => {}
+                    other => decided = Some(other),
+                }
+            }
+        }
         for input in &inputs {
             match input {
-                Input::Key(k) => {
-                    if let Some(key) = sources_key(k) {
-                        match dialog.key(key) {
-                            sources::Outcome::Continue => {}
-                            other => decided = Some(other),
-                        }
-                    }
-                }
                 Input::Wheel { notches, .. } => dialog.scroll(notches.signum() as i32),
                 Input::Closed { .. } => anyhow::bail!("the compositor closed the picker"),
                 Input::Configured { layer: l } if *l == layer => {
@@ -864,27 +1024,25 @@ fn run_select(
     let mut last_point = None;
 
     let slot_of = |layer: usize| placed.iter().position(|(_, l)| *l == layer);
+    // The first overlay has the keyboard: its scene's sheet hears the keys.
+    let mut keyboard = Keyboard::default();
     let outcome = loop {
         if ctx.cancel.is_cancelled() {
             break None;
         }
-        let inputs = overlay.pump(Duration::from_millis(100), &[stage.events_fd()])?;
+        let inputs = overlay.pump(
+            keyboard.wait(Duration::from_millis(100)),
+            &[stage.events_fd()],
+        )?;
         let mut decided = None;
+        for k in keyboard.take(&mut overlay, &stage, sheets.first()) {
+            match select_key(&k).map(|key| sel.key(key, k.shift)) {
+                Some(select::Outcome::Continue) | None => {}
+                Some(other) => decided = Some(other),
+            }
+        }
         for input in &inputs {
             let o = match input {
-                Input::Key(k) => {
-                    let key = match k.sym {
-                        keysyms::KEY_Escape => Some(select::Key::Escape),
-                        keysyms::KEY_Return | keysyms::KEY_KP_Enter => Some(select::Key::Enter),
-                        keysyms::KEY_space => Some(select::Key::Space),
-                        keysyms::KEY_Left | keysyms::KEY_KP_Left => Some(select::Key::Left),
-                        keysyms::KEY_Right | keysyms::KEY_KP_Right => Some(select::Key::Right),
-                        keysyms::KEY_Up | keysyms::KEY_KP_Up => Some(select::Key::Up),
-                        keysyms::KEY_Down | keysyms::KEY_KP_Down => Some(select::Key::Down),
-                        _ => None,
-                    };
-                    key.map(|key| sel.key(key, k.shift))
-                }
                 Input::Enter { layer, x, y } | Input::Motion { layer, x, y } => {
                     if let Some(s) = slot_of(*layer) {
                         sel.motion(s, (*x, *y));
@@ -1114,36 +1272,27 @@ fn run_access(ctx: &Ctx, q: &AccessQuestion) -> anyhow::Result<Option<access::Ou
         size,
         scale,
     )?;
+    let mut keyboard = Keyboard::default();
     let mut arming = Arming::new();
     let outcome = loop {
         if ctx.cancel.is_cancelled() {
             break None;
         }
-        let inputs = overlay.pump(Duration::from_millis(100), &[stage.events_fd()])?;
+        let inputs = overlay.pump(
+            keyboard.wait(Duration::from_millis(100)),
+            &[stage.events_fd()],
+        )?;
         let mut decided = None;
+        for k in keyboard.take(&mut overlay, &stage, Some(&sheet)) {
+            if let Some(key) = access_key(&k) {
+                match dialog.key(key) {
+                    access::Outcome::Continue => {}
+                    other => decided = Some(other),
+                }
+            }
+        }
         for input in &inputs {
             match input {
-                Input::Key(k) => {
-                    let key = match k.sym {
-                        keysyms::KEY_Escape => Some(access::Key::Escape),
-                        keysyms::KEY_Return | keysyms::KEY_KP_Enter => Some(access::Key::Enter),
-                        keysyms::KEY_space => Some(access::Key::Space),
-                        keysyms::KEY_Tab if k.shift => Some(access::Key::BackTab),
-                        keysyms::KEY_ISO_Left_Tab => Some(access::Key::BackTab),
-                        keysyms::KEY_Tab => Some(access::Key::Tab),
-                        keysyms::KEY_Left => Some(access::Key::Left),
-                        keysyms::KEY_Right => Some(access::Key::Right),
-                        keysyms::KEY_Up => Some(access::Key::Up),
-                        keysyms::KEY_Down => Some(access::Key::Down),
-                        _ => None,
-                    };
-                    if let Some(key) = key {
-                        match dialog.key(key) {
-                            access::Outcome::Continue => {}
-                            other => decided = Some(other),
-                        }
-                    }
-                }
                 Input::Closed { .. } => anyhow::bail!("the compositor closed the dialog"),
                 other => forward_pointer(&stage, &sheet, other),
             }
@@ -1491,36 +1640,98 @@ mod tests {
 
     #[test]
     fn keys_for_the_picker() {
-        let k = |sym, shift, ctrl| KeyPress {
-            sym,
+        let k = |name: &str, shift, ctrl| KeyPress {
+            name: name.into(),
             shift,
             ctrl,
             alt: false,
         };
         assert_eq!(
-            sources_key(&k(keysyms::KEY_Tab, false, false)),
+            sources_key(&k("Tab", false, false)),
             Some(sources::Key::Tab)
         );
         assert_eq!(
-            sources_key(&k(keysyms::KEY_ISO_Left_Tab, true, false)),
+            sources_key(&k("ISO_Left_Tab", true, false)),
             Some(sources::Key::BackTab)
         );
         assert_eq!(
-            sources_key(&k(keysyms::KEY_Tab, false, true)),
+            sources_key(&k("Tab", false, true)),
             Some(sources::Key::NextTab)
         );
         assert_eq!(
-            sources_key(&k(keysyms::KEY_ISO_Left_Tab, true, true)),
+            sources_key(&k("ISO_Left_Tab", true, true)),
             Some(sources::Key::PrevTab)
         );
         assert_eq!(
-            sources_key(&k(keysyms::KEY_Page_Down, false, true)),
+            sources_key(&k("Next", false, true)),
             Some(sources::Key::NextTab)
         );
         assert_eq!(
-            sources_key(&k(keysyms::KEY_Escape, false, false)),
+            sources_key(&k("Escape", false, false)),
             Some(sources::Key::Escape)
         );
-        assert_eq!(sources_key(&k(keysyms::KEY_a, false, false)), None);
+        assert_eq!(sources_key(&k("a", false, false)), None);
+    }
+
+    /// The keys as scaena makes them from a keymap (here US international,
+    /// with dead keys, and Russian): the dialogs' keys are the same keys
+    /// whatever the layout; a dead key and what it composes are no key of
+    /// theirs, and Shift+Tab is Shift+Tab.
+    #[test]
+    fn keys_through_scaena_whatever_the_layout() {
+        use pleamar::embed::Keys;
+        // Linux key codes.
+        const ESC: u32 = 1;
+        const TAB: u32 = 15;
+        const APOSTROPHE: u32 = 40;
+        const E: u32 = 18;
+        const ENTER: u32 = 28;
+        const LEFT: u32 = 105;
+        let press = |keys: &Keys, code| {
+            let t = keys.translate(code, KeyState::Pressed).expect("a keymap");
+            keys.translate(code, KeyState::Released);
+            t
+        };
+        for (layout, variant) in [("us", "intl"), ("ru", "")] {
+            let keys = Keys::default();
+            if let Err(e) = keys.keymap_names(layout, variant, None) {
+                eprintln!("skipping {layout}: {e}");
+                continue;
+            }
+            for (code, want) in [
+                (ESC, sources::Key::Escape),
+                (TAB, sources::Key::Tab),
+                (ENTER, sources::Key::Enter),
+                (LEFT, sources::Key::Left),
+            ] {
+                let t = press(&keys, code);
+                assert_eq!(
+                    sources_key(&KeyPress::of(&t)),
+                    Some(want),
+                    "{layout}: {t:?}"
+                );
+            }
+            // Shift held, as wl_keyboard.modifiers says it (Shift is mod bit 0).
+            keys.modifiers(1, 0, 0, 0);
+            let t = press(&keys, TAB);
+            assert_eq!(
+                sources_key(&KeyPress::of(&t)),
+                Some(sources::Key::BackTab),
+                "{layout}: {t:?}"
+            );
+            keys.modifiers(0, 0, 0, 0);
+        }
+        // A dead key waits, and what it composes types é: neither moves.
+        let keys = Keys::default();
+        if keys.keymap_names("us", "intl", None).is_ok() {
+            let dead = press(&keys, APOSTROPHE);
+            assert!(dead.composing, "{dead:?}");
+            assert_eq!(sources_key(&KeyPress::of(&dead)), None);
+            let e = press(&keys, E);
+            assert_eq!(e.text.as_deref(), Some("é"), "{e:?}");
+            assert_eq!(sources_key(&KeyPress::of(&e)), None);
+            assert_eq!(access_key(&KeyPress::of(&e)), None);
+            assert_eq!(select_key(&KeyPress::of(&e)), None);
+        }
     }
 }

@@ -1,7 +1,9 @@
 //! The dialogs' Wayland side: a connection of their own to limen, overlay
 //! layer surfaces (`zwlr_layer_shell_v1`, the overlay layer, over every
 //! edge, the keyboard exclusively), subsurfaces, pictures in shared
-//! memory, and the seat's keyboard (through xkbcommon) and pointer.
+//! memory, and the seat's keyboard and pointer. The keyboard is handed on
+//! as `wl_keyboard` says it ([`KeyboardEvent`]): scaena makes keysyms and
+//! composed text of it (`pleamar::embed::Host::keymap`, `Sheet::key_event`).
 //!
 //! One `Overlay` per dialog, on the dialog's own thread: closing it (or
 //! dropping it) takes every surface away with the connection. scaena
@@ -10,7 +12,8 @@
 //! double-buffered state on a surface a scene is attached to.
 //!
 //! Handlers only record what happened; [`Overlay::pump`] hands it out as
-//! [`Input`]s, in order.
+//! [`Input`]s, in order, and [`Overlay::take_keyboard`] the keyboard's
+//! events.
 
 use std::{
     os::fd::{AsFd, AsRawFd, OwnedFd},
@@ -58,7 +61,6 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{self, ZwlrLayerShellV1},
     zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1},
 };
-use xkbcommon::xkb;
 
 /// One output, as the overlay's connection sees it.
 #[derive(Debug, Clone)]
@@ -71,19 +73,25 @@ pub struct OutputInfo {
     global: u32,
 }
 
-/// A pressed key, through the keymap.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyPress {
-    /// The keysym (`xkb::keysyms`).
-    pub sym: u32,
-    pub shift: bool,
-    pub ctrl: bool,
-    pub alt: bool,
+/// The seat's keyboard, as `wl_keyboard` says it, for scaena to make
+/// keysyms and text of. Kept until taken, so a keymap sent while the
+/// overlay connects reaches the dialog's scene once it has one.
+#[derive(Debug)]
+pub enum KeyboardEvent {
+    /// `keymap` (`xkb_v1`): the descriptor and its size.
+    Keymap(OwnedFd, u32),
+    /// `modifiers`: depressed, latched, locked, group.
+    Modifiers([u32; 4]),
+    /// `repeat_info`: keys a second, delay in ms.
+    Repeat(i32, i32),
+    /// `key`: the evdev code, pressed or released.
+    Key(u32, bool),
+    /// `enter` (true) and `leave` (false).
+    Focus(bool),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
-    Key(KeyPress),
     /// The pointer came over layer `layer` (its surface or one of its
     /// subsurfaces), at (x, y) in the layer's logical pixels.
     Enter {
@@ -165,22 +173,13 @@ impl Drop for Picture {
 #[derive(Default)]
 struct Inbox {
     inputs: Vec<Input>,
-}
-
-struct Repeat {
-    code: u32,
-    next: Instant,
+    keyboard: Vec<KeyboardEvent>,
 }
 
 pub struct Wl {
     outputs: Vec<OutputInfo>,
     layers: Vec<Layer>,
     inbox: Inbox,
-    xkb_context: xkb::Context,
-    xkb: Option<xkb::State>,
-    /// Keys per second and the delay before they repeat (ms).
-    repeat_info: (i32, i32),
-    repeat: Option<Repeat>,
     pointer_layer: Option<usize>,
     pointer_serial: u32,
     pointer: Option<WlPointer>,
@@ -226,10 +225,6 @@ impl Overlay {
             outputs: Vec::new(),
             layers: Vec::new(),
             inbox: Inbox::default(),
-            xkb_context: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
-            xkb: None,
-            repeat_info: (25, 600),
-            repeat: None,
             pointer_layer: None,
             pointer_serial: 0,
             pointer: None,
@@ -582,25 +577,15 @@ impl Overlay {
 
     /// Sends everything, waits at most `timeout` for the compositor or one
     /// of `extra` (descriptors that wake the dialog), and hands out what
-    /// came in, held keys repeating included.
+    /// came in (the keyboard's events wait for [`Overlay::take_keyboard`]).
     pub fn pump(&mut self, timeout: Duration, extra: &[i32]) -> anyhow::Result<Vec<Input>> {
-        let timeout = match &self.wl.repeat {
-            Some(r) => timeout.min(r.next.saturating_duration_since(Instant::now())),
-            None => timeout,
-        };
         self.read(timeout, extra)?;
-        let now = Instant::now();
-        if let Some(r) = &mut self.wl.repeat
-            && r.next <= now
-        {
-            let code = r.code;
-            let every = Duration::from_millis((1000 / self.wl.repeat_info.0.max(1)) as u64);
-            r.next = now + every;
-            if let Some(key) = self.wl.translate(code) {
-                self.wl.inbox.inputs.push(Input::Key(key));
-            }
-        }
         Ok(std::mem::take(&mut self.wl.inbox.inputs))
+    }
+
+    /// The keyboard's events since the last call, in order.
+    pub fn take_keyboard(&mut self) -> Vec<KeyboardEvent> {
+        std::mem::take(&mut self.wl.inbox.keyboard)
     }
 }
 
@@ -657,28 +642,6 @@ impl Wl {
             .iter()
             .position(|l| &l.surface == surface || l.subsurfaces.iter().any(|(s, _)| s == surface))
     }
-
-    fn translate(&self, code: u32) -> Option<KeyPress> {
-        let state = self.xkb.as_ref()?;
-        let keycode = xkb::Keycode::new(code + 8);
-        let sym = state.key_get_one_sym(keycode).raw();
-        let active = |m| state.mod_name_is_active(m, xkb::STATE_MODS_EFFECTIVE);
-        Some(KeyPress {
-            sym,
-            shift: active(xkb::MOD_NAME_SHIFT),
-            ctrl: active(xkb::MOD_NAME_CTRL),
-            alt: active(xkb::MOD_NAME_ALT),
-        })
-    }
-}
-
-/// Keys that repeat while held: moving, not deciding.
-fn repeats(sym: u32) -> bool {
-    use xkb::keysyms as k;
-    matches!(
-        sym,
-        k::KEY_Left | k::KEY_Right | k::KEY_Up | k::KEY_Down | k::KEY_Tab | k::KEY_ISO_Left_Tab
-    )
 }
 
 impl Dispatch<WlRegistry, GlobalListContents> for Wl {
@@ -761,44 +724,14 @@ impl Dispatch<WlKeyboard, ()> for Wl {
                 format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
                 fd,
                 size,
-            } => {
-                // SAFETY: the compositor's keymap, mapped read-only by xkbcommon.
-                let keymap = unsafe {
-                    xkb::Keymap::new_from_fd(
-                        &state.xkb_context,
-                        fd,
-                        size as usize,
-                        xkb::KEYMAP_FORMAT_TEXT_V1,
-                        xkb::COMPILE_NO_FLAGS,
-                    )
-                };
-                match keymap {
-                    Ok(Some(keymap)) => state.xkb = Some(xkb::State::new(&keymap)),
-                    _ => tracing::warn!("the compositor's keymap cannot be read"),
-                }
-            }
+            } => state.inbox.keyboard.push(KeyboardEvent::Keymap(fd, size)),
             wl_keyboard::Event::Key {
                 key,
                 state: WEnum::Value(s),
                 ..
             } => {
                 let pressed = s == wl_keyboard::KeyState::Pressed;
-                if pressed {
-                    if let Some(k) = state.translate(key) {
-                        if repeats(k.sym) && state.repeat_info.0 > 0 {
-                            state.repeat = Some(Repeat {
-                                code: key,
-                                next: Instant::now()
-                                    + Duration::from_millis(state.repeat_info.1.max(0) as u64),
-                            });
-                        } else {
-                            state.repeat = None;
-                        }
-                        state.inbox.inputs.push(Input::Key(k));
-                    }
-                } else if state.repeat.as_ref().is_some_and(|r| r.code == key) {
-                    state.repeat = None;
-                }
+                state.inbox.keyboard.push(KeyboardEvent::Key(key, pressed));
             }
             wl_keyboard::Event::Modifiers {
                 mods_depressed,
@@ -806,13 +739,22 @@ impl Dispatch<WlKeyboard, ()> for Wl {
                 mods_locked,
                 group,
                 ..
-            } => {
-                if let Some(x) = &mut state.xkb {
-                    x.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
-                }
+            } => state.inbox.keyboard.push(KeyboardEvent::Modifiers([
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+            ])),
+            wl_keyboard::Event::Enter { .. } => {
+                state.inbox.keyboard.push(KeyboardEvent::Focus(true))
             }
-            wl_keyboard::Event::Leave { .. } => state.repeat = None,
-            wl_keyboard::Event::RepeatInfo { rate, delay } => state.repeat_info = (rate, delay),
+            wl_keyboard::Event::Leave { .. } => {
+                state.inbox.keyboard.push(KeyboardEvent::Focus(false))
+            }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => state
+                .inbox
+                .keyboard
+                .push(KeyboardEvent::Repeat(rate, delay)),
             _ => {}
         }
     }
