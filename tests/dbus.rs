@@ -454,8 +454,7 @@ fn restore_data_brings_the_choice_back() {
 
         // Forgotten from the shell: asked again (here, the first output).
         let captures = captures_proxy(&g).await;
-        let remembered: Vec<(String, String, u64, Vec<(u32, String, String)>)> =
-            captures.get_property("Remembered").await.unwrap();
+        let remembered: Vec<RememberedEntry> = captures.get_property("Remembered").await.unwrap();
         assert_eq!(remembered.len(), 1);
         assert_eq!(remembered[0].1, "org.example.App");
         assert_eq!(remembered[0].3[0].1, "HDMI-A-1");
@@ -494,6 +493,9 @@ async fn captures_proxy(f: &Fixture) -> zbus::Proxy<'static> {
         .await
         .unwrap()
 }
+
+/// `Remembered`: id, app id, last used, sources (type, id, title).
+type RememberedEntry = (String, String, u64, Vec<(u32, String, String)>);
 
 type SessionEntry = (zbus::zvariant::OwnedObjectPath, HashMap<String, OwnedValue>);
 

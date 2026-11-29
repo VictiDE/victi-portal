@@ -192,14 +192,11 @@ fn hold_idle(socket: Option<PathBuf>) -> anyhow::Result<Option<IdleThread>> {
             };
             let _ = ready_tx.send(Ok(true));
             // Keep the connection answered until let go.
-            loop {
-                match stop_rx.recv_timeout(std::time::Duration::from_millis(200)) {
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if overlay.pump(std::time::Duration::ZERO, &[]).is_err() {
-                            break;
-                        }
-                    }
-                    _ => break,
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                stop_rx.recv_timeout(std::time::Duration::from_millis(200))
+            {
+                if overlay.pump(std::time::Duration::ZERO, &[]).is_err() {
+                    break;
                 }
             }
             drop(hold);

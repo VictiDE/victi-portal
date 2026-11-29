@@ -891,7 +891,7 @@ fn run_select(
                         stage.text("hex", &loupe::hex([p[0], p[1], p[2]]));
                         let pixels = loupe::render(image, (bx, by), style);
                         // A picture the compositor is done with, or a new one.
-                        loupe_pics.retain(|p| Overlay::busy(p));
+                        loupe_pics.retain(Overlay::busy);
                         let pic = overlay.picture(side, side, &pixels)?;
                         let (lw, lh) = (frames[slot].logical.0, frames[slot].logical.1);
                         let ls = f64::from(logical_side);

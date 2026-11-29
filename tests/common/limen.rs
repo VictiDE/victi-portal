@@ -262,6 +262,9 @@ pub mod serde_json_lite {
     pub struct Reply(pub String);
 }
 
+/// A cursor meta: the position, and the bitmap's size if it had one.
+pub type CursorSeen = ((i32, i32), Option<(u32, u32)>);
+
 /// What the test consumer saw.
 #[derive(Default)]
 pub struct Seen {
@@ -273,7 +276,7 @@ pub struct Seen {
     pub times: Vec<Instant>,
     pub pts: Vec<i64>,
     /// Cursor metas seen: position, and the bitmap's size if it had one.
-    pub cursors: Vec<((i32, i32), Option<(u32, u32)>)>,
+    pub cursors: Vec<CursorSeen>,
     /// Buffers that carried the cursor and no picture.
     pub cursor_only: usize,
 }

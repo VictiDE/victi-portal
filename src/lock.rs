@@ -90,10 +90,7 @@ impl Inner {
             "org.freedesktop.login1.Session",
         )
         .await?;
-        proxy
-            .get_property::<bool>("LockedHint")
-            .await
-            .map_err(Into::into)
+        proxy.get_property::<bool>("LockedHint").await
     }
 }
 

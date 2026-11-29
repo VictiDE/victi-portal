@@ -25,6 +25,10 @@ use super::{
 use crate::picker::{AccessQuestion, Cancel};
 
 type Choice = (String, String, Vec<(String, String)>, String);
+/// A switch: id, label, initially on.
+type Toggle = (String, String, bool);
+/// An answer: id, value.
+type Picked = (String, String);
 
 pub struct Access {
     portal: Arc<Portal>,
@@ -38,7 +42,7 @@ impl Access {
 
 /// The switches among `choices` (id, label, initially on), and every
 /// choice's initial answer.
-pub fn read_choices(choices: &[Choice]) -> (Vec<(String, String, bool)>, Vec<(String, String)>) {
+pub fn read_choices(choices: &[Choice]) -> (Vec<Toggle>, Vec<Picked>) {
     let toggles = choices
         .iter()
         .filter(|(_, _, options, _)| options.is_empty())
