@@ -250,7 +250,7 @@ The logind bus is the system bus, or `VICTI_PORTAL_LOGIND_BUS`. A part that cann
 
 ## Wallpaper
 
-`SetWallpaperURI` takes a `file://` picture, copies it to `$XDG_DATA_HOME/victi/wallpapers/` (the application's file may go away, or be in its sandbox), shows it in the Access dialog when the application asks for a preview (`show-preview`), and runs the `wallpaper` command of `portal.toml` (`VICTI_PORTAL_WALLPAPER`) with the copy's path and `background`, `lockscreen` or `both` (`set-on`, default `both`); its exit status is the answer. The default is `victi-shell msg wallpaper set PATH TARGET`. victi-shell has that order, but its form is `wallpaper set PATH [FIT] [OUTPUT]` (supervisor/src/control.rs): `background`, `lockscreen` and `both` are not fits, so the shell reads the target as the name of an output. The two have not been run together; until the shell takes a target (or `portal.toml`'s `wallpaper` names a command that does), do not expect the wallpaper to change. The frontend asks Access ("Allow Apps to Set Backgrounds?") before it calls the backend, the first time.
+`SetWallpaperURI` takes a `file://` picture, copies it to `$XDG_DATA_HOME/victi/wallpapers/` (the application's file may go away, or be in its sandbox), shows it in the Access dialog when the application asks for a preview (`show-preview`), and runs the `wallpaper` command of `portal.toml` (`VICTI_PORTAL_WALLPAPER`) with the copy's path and `background`, `lockscreen` or `both` (`set-on`, default `both`); its exit status is the answer. The default is `victi-shell msg wallpaper set PATH TARGET`. victi-shell has that order (supervisor/src/control.rs): it takes `background` and `both` as the desktop's wallpaper and refuses `lockscreen`, as the lock screen has no wallpaper of its own, so a request for the lock screen alone fails. The two have not been run together. The frontend asks Access ("Allow Apps to Set Backgrounds?") before it calls the backend, the first time.
 
 ## Notification
 
@@ -332,7 +332,7 @@ From scaena (the embedding, `victi/library.md`):
 
 From victi-shell:
 
-1. **`victi-shell msg wallpaper set PATH background|lockscreen|both`**: the command the Wallpaper portal runs (exit status 0 when set). Not on main.
+1. **`victi-shell msg wallpaper set PATH background|lockscreen|both`**: the command the Wallpaper portal runs (exit status 0 when set). Done in victi-shell (`lockscreen` alone is refused).
 2. The bar reading `org.victi.portal.Captures1` for the indicator's tooltip and a "Stop sharing" item calling `Stop` (today the portal lights `capture.active` through `victi-shell msg bar capture on|off`).
 3. The portal's scenes installed with the shell's (`PREFIX/share/victi/scenes/portal/`), or moved into victi-shell; they import `../lib/`.
 4. In `lib/controls.scn`, the primary `Button` keeps white text on the accent in high contrast (about 3.3:1 on the default accent): a high-contrast primary button could be the text colour on the plate.
