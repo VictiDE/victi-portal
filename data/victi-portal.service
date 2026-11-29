@@ -1,0 +1,12 @@
+[Unit]
+Description=Portal service (VictiDE implementation)
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.impl.portal.desktop.victi
+ExecStart=/usr/lib/victi-portal
+Restart=on-failure
+Slice=session.slice

@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.freedesktop.impl.portal.desktop.victi
+Exec=/usr/lib/victi-portal
+SystemdService=victi-portal.service
