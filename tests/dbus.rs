@@ -147,6 +147,7 @@ struct Opts<'a> {
     source: Option<&'a str>,
     victi_toml: Option<&'a str>,
     ui: Option<Arc<dyn Ui>>,
+    lock: Option<Arc<dyn victi_portal::lock::LockState>>,
     /// Where remembered choices are kept (else in memory).
     state: Option<std::path::PathBuf>,
     indicator: Option<String>,
@@ -157,6 +158,7 @@ async fn fixture_opts(name: &str, opts: Opts<'_>) -> Fixture {
         source,
         victi_toml,
         ui,
+        lock,
         state,
         indicator,
     } = opts;
@@ -182,6 +184,9 @@ async fn fixture_opts(name: &str, opts: Opts<'_>) -> Fixture {
     let mut services = Services::configured(Arc::new(backend.clone()), &config);
     if let Some(ui) = ui {
         services.ui = ui;
+    }
+    if let Some(lock) = lock {
+        services.lock = lock;
     }
     let (service, _) = dbus::serve_with(builder, services, config).await.unwrap();
     let client = zbus::connection::Builder::address(bus.address.as_str())
@@ -1218,4 +1223,67 @@ fn uri_path(uri: &str) -> std::path::PathBuf {
         }
     }
     std::path::PathBuf::from(String::from_utf8(out).unwrap())
+}
+
+struct Locked;
+
+impl victi_portal::lock::LockState for Locked {
+    fn locked(&self) -> BoxFuture<bool> {
+        Box::pin(async { true })
+    }
+}
+
+#[test]
+fn no_dialog_while_the_session_is_locked() {
+    async_io::block_on(async {
+        let asked = Arc::new(Mutex::new(Asked::default()));
+        let ui = Arc::new(FakeUi {
+            answer: Answer::Choose(vec!["DP-1"], 1, false),
+            asked: Arc::clone(&asked),
+        });
+        let f = fixture_opts(
+            "locked",
+            Opts {
+                ui: Some(ui),
+                lock: Some(Arc::new(Locked)),
+                ..Opts::default()
+            },
+        )
+        .await;
+        let (_, (code, _)) = cast(&f, 1, HashMap::new()).await;
+        assert_eq!(code, 2, "no picker while locked");
+        let (code, _) = call(
+            &f,
+            SCREENSHOT,
+            "Screenshot",
+            &(
+                path("/org/freedesktop/portal/desktop/request/test/l"),
+                "org.example.App",
+                "",
+                HashMap::from([("interactive", Value::from(true))]),
+            ),
+        )
+        .await;
+        assert_eq!(code, 2, "no interactive screenshot while locked");
+        // Not interactive: no dialog is needed (the frontend asked Access).
+        let (code, _) = call(
+            &f,
+            SCREENSHOT,
+            "Screenshot",
+            &(
+                path("/org/freedesktop/portal/desktop/request/test/m"),
+                "org.example.App",
+                "",
+                HashMap::<&str, Value<'_>>::new(),
+            ),
+        )
+        .await;
+        assert_eq!(code, 0);
+        let a = asked.lock().unwrap();
+        assert!(
+            a.casts.is_empty() && a.shots.is_empty(),
+            "nothing was asked"
+        );
+        assert!(f.backend.record.lock().unwrap().started.is_empty());
+    });
 }
