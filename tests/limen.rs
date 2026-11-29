@@ -241,10 +241,18 @@ fn screen_cast_through_pipewire_matches_limens_screenshot() {
         }
         limen.wait_settled();
     }
-    // Let the last frame of the settled scene arrive, then check that an
-    // unchanged scene sends nothing more.
-    std::thread::sleep(Duration::from_millis(500));
-    let count_settled = seen.lock().unwrap().frames;
+    // Let the last frame of the settled scene arrive (no frame for 700 ms:
+    // on a loaded machine the last one can come well after limen settled),
+    // then check that an unchanged scene sends nothing more.
+    let mut count_settled = seen.lock().unwrap().frames;
+    loop {
+        std::thread::sleep(Duration::from_millis(700));
+        let now = seen.lock().unwrap().frames;
+        if now == count_settled {
+            break;
+        }
+        count_settled = now;
+    }
     std::thread::sleep(Duration::from_millis(1000));
     let count_after = seen.lock().unwrap().frames;
     let reference = limen.screenshot(&dir.path().join("limen-after.png"));
