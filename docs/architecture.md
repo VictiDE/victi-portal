@@ -198,6 +198,8 @@ Each dialog is a dialog of the portal's on AT-SPI (`Instance::expose`, scaena's 
 
 A program on the accessibility bus can read the dialog and press what a hand can press, Share and Allow included (the half-second arming holds for those presses too). That is the accessibility bus's model: any unsandboxed process of the user may, and such a process can already capture the screen through limen directly and write the permission store. Sandboxed applications reach the accessibility bus only through Flatpak's proxy, which lets them talk to AT-SPI's registry, not call into other applications, so a sandboxed application cannot press the portal's dialogs. Keeping the deciding buttons for a person's hand would need `agent: no` on them, which the shell's `Button` (`lib/controls.scn`) has no parameter for, and would leave a screen reader user only the keyboard, whose focus a screen reader does not hear (above).
 
+Known fault (scaena): a press asked over AT-SPI is a hand moved to where the button was when it was asked, pressing there about 300 ms later. If the dialog is laid out again meanwhile (its fonts load after its first frames: Cancel is first drawn where Share ends up), the press lands on what is there then: `tests/atspi.rs` saw Cancel pressed over AT-SPI share the screen once in about a dozen runs on lavapipe, before it learnt to wait for the layout to settle. See What other parts need.
+
 ### What the dialogs do against tricks, and what they cannot
 
 - They are overlay layer surfaces (`zwlr_layer_shell_v1` overlay layer) over every edge of the output, with the keyboard exclusively: the requesting application keeps no keyboard while one is up, and clicks on the dimmed desktop go to the dialog, not to the application.
@@ -335,8 +337,9 @@ From metator (its socket, `docs/ipc.md`), for `GlobalShortcuts`:
 From scaena (the embedding, `victi/library.md`):
 
 1. **The host's focus on AT-SPI**: a way for the program to say which zone has its keyboard focus (`Instance::set_focus(zone)` or a fact the bridge reads), so a screen reader hears the portal's own focus ring move; or a way to set where the runtime's focus (`focus.*`) is, so the dialogs could hand it the keys (Access must start on Deny).
-2. Images from memory (`Instance::image(name, width, height, rgba)`) instead of a PNG file with a version: miniatures and frozen frames are written to the runtime directory and read back today.
-3. Models through the embedding (`Instance::model(name, records)`): lists are a `repeat` of 24 indexed facts and texts today.
+2. **An AT-SPI press that presses the node asked for**: today it is the agent's hand moved to the zone's point and pressing there after the cursor's trip (up to 300 ms), so a layout change in between presses whatever is there then (`src/a11y.rs` `do_action` → `Act::Press` → `render.rs` `Step::Point`/`Step::Cursor`/`Step::Down`). For a consent dialog that can turn Cancel into Share. The press should go to the zone itself (its `on press`), or check that the zone is still under the hand at `Down` and fail otherwise.
+3. Images from memory (`Instance::image(name, width, height, rgba)`) instead of a PNG file with a version: miniatures and frozen frames are written to the runtime directory and read back today.
+4. Models through the embedding (`Instance::model(name, records)`): lists are a `repeat` of 24 indexed facts and texts today.
 
 From victi-shell:
 
