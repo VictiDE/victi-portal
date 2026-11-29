@@ -154,6 +154,8 @@ pub fn private_env(command: &mut Command, dir: &Path, bus: &str) {
         .env("XDG_CACHE_HOME", dir.join("cache"))
         .env("DBUS_SESSION_BUS_ADDRESS", bus)
         .env("GIO_USE_VFS", "local")
+        .env("GVFS_DISABLE_FUSE", "1")
+        .env("GVFS_REMOTE_VOLUME_MONITOR_IGNORE", "1")
         .env("GSETTINGS_BACKEND", "memory")
         .env_remove("PIPEWIRE_REMOTE")
         .env_remove("WAYLAND_DISPLAY")
@@ -242,5 +244,7 @@ pub fn use_private_env_in_process(dir: &Path, bus: &str) {
         std::env::set_var("PIPEWIRE_RUNTIME_DIR", dir.join("run"));
         std::env::remove_var("PIPEWIRE_REMOTE");
         std::env::set_var("DBUS_SESSION_BUS_ADDRESS", bus);
+        std::env::set_var("GIO_USE_VFS", "local");
+        std::env::set_var("GVFS_DISABLE_FUSE", "1");
     }
 }
