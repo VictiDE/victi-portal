@@ -15,6 +15,7 @@ pub mod image;
 pub mod inhibit;
 pub mod lock;
 pub mod negotiate;
+pub mod pacing;
 pub mod picker;
 pub mod pods;
 pub mod restore;

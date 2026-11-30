@@ -11,8 +11,15 @@
 //! limen to capture into it (the first frame comes at once, the next ones
 //! when the source changed), and on `ready` fill in the chunk, the header
 //! (presentation time, sequence) and damage metadata and queue it. The
-//! negotiation is `negotiate::Negotiator`; see there for how formats and
-//! modifiers are agreed on.
+//! next capture is asked for at once, so the frame after it is the
+//! source's next changed frame: every frame a changing output renders is
+//! captured. Whether a frame goes is decided on its presentation time
+//! ([`Pacer`]: no more than the stream's frame rate); one that comes too
+//! soon is held back, replaced by the next frame (which then carries both
+//! damages), and sent all the same if no newer frame follows in two
+//! intervals, so the consumer never keeps an old picture of a source that
+//! stopped changing. The negotiation is `negotiate::Negotiator`; see there
+//! for how formats and modifiers are agreed on.
 //!
 //! PipeWire objects live on their own thread with its main loop. Other
 //! threads talk to it through a `pipewire::channel`.
@@ -48,6 +55,7 @@ use crate::{
         SessionEvent, SessionId, memfd,
     },
     negotiate::{Constraints, Negotiator, Step, dmabuf_plan, shm_plan},
+    pacing::Pacer,
     pods,
     source::SourceInfo,
 };
@@ -55,6 +63,9 @@ use crate::{
 /// How long to wait for new constraints after a frame failed with
 /// `buffer_constraints` before opening a new session.
 const CONSTRAINTS_WAIT: Duration = Duration::from_millis(500);
+
+/// How often a stream's pacing is logged (at debug level).
+const STATS_EVERY: Duration = Duration::from_secs(5);
 
 /// What `Start` reports for a stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,6 +323,65 @@ struct CursorMeta {
     last_sent: Option<Instant>,
 }
 
+/// A captured frame that came too soon after the last one that went.
+struct HeldFrame {
+    slot: u64,
+    raw: *mut pw_sys::pw_buffer,
+    info: FrameInfo,
+    pts: u64,
+    /// When it goes if no newer frame came (monotonic nanoseconds).
+    rescue_at: u64,
+}
+
+/// What a stream did since its pacing was last logged.
+struct Stats {
+    since: Instant,
+    sent: u32,
+    latency_sum: u64,
+    latency_max: u64,
+    /// Frames that came too soon and were replaced by a newer one.
+    replaced: u32,
+    /// Frames that came too soon and went late, no newer one following.
+    rescued: u32,
+}
+
+impl Stats {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            sent: 0,
+            latency_sum: 0,
+            latency_max: 0,
+            replaced: 0,
+            rescued: 0,
+        }
+    }
+
+    /// A frame went `latency` nanoseconds after it was presented; logs and
+    /// starts again every [`STATS_EVERY`].
+    fn sent(&mut self, stream: u64, latency: u64) {
+        self.sent += 1;
+        self.latency_sum += latency;
+        self.latency_max = self.latency_max.max(latency);
+        let elapsed = self.since.elapsed();
+        if elapsed >= STATS_EVERY {
+            tracing::debug!(
+                stream,
+                fps = format_args!("{:.1}", f64::from(self.sent) / elapsed.as_secs_f64()),
+                latency_ms = format_args!(
+                    "{:.1}",
+                    self.latency_sum as f64 / f64::from(self.sent) / 1e6
+                ),
+                latency_max_ms = format_args!("{:.1}", self.latency_max as f64 / 1e6),
+                replaced = self.replaced,
+                rescued = self.rescued,
+                "pacing (latency: presented to queued)"
+            );
+            *self = Self::new();
+        }
+    }
+}
+
 struct CursorBuffer {
     id: u64,
     fd: OwnedFd,
@@ -338,9 +408,15 @@ struct StreamData {
     next_slot: u64,
     /// The buffer limen is copying into.
     in_flight: Option<(u64, *mut pw_sys::pw_buffer)>,
+    /// A frame that came too soon, waiting to be replaced or rescued.
+    held: Option<HeldFrame>,
+    /// A dequeued buffer for the next capture (a replaced frame's).
+    spare: Option<(u64, *mut pw_sys::pw_buffer)>,
     streaming: bool,
     seq: u64,
-    last_frame: Option<Instant>,
+    /// When frames may go: the stream's rate.
+    pacer: Pacer,
+    stats: Stats,
     started: Option<oneshot::Sender<Result<StreamStarted, String>>>,
     closed: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -477,9 +553,12 @@ impl Ctx {
                         slots: HashMap::new(),
                         next_slot: 1,
                         in_flight: None,
+                        held: None,
+                        spare: None,
                         streaming: false,
                         seq: 0,
-                        last_frame: None,
+                        pacer: Pacer::new(f64::from(self.settings.max_fps)),
+                        stats: Stats::new(),
                         started: Some(request.started),
                         closed: Some(request.closed),
                     }),
@@ -738,7 +817,11 @@ impl Ctx {
                 return;
             }
         };
-        tracing::info!(stream = id, ?chosen, "the consumer picked a format");
+        // The consumer may want fewer frames than the portal's cap.
+        let max_fps = f64::from(self.settings.max_fps);
+        let fps = pods::max_framerate(pod).map_or(max_fps, |f| f.min(max_fps));
+        tracing::info!(stream = id, ?chosen, fps, "the consumer picked a format");
+        entry.data.borrow_mut().pacer.set_rate(fps);
         let (step, size) = {
             let mut d = entry.data.borrow_mut();
             let allocator = d.allocator.clone();
@@ -789,6 +872,10 @@ impl Ctx {
                 d.capture.close_session(old);
                 d.session = Self::open_session(&self.tx, &d.capture, id, &source, paint);
                 d.in_flight = None;
+                // Buffers of the old format; PipeWire removes them.
+                d.held = None;
+                d.spare = None;
+                d.pacer.reset();
                 tracing::info!(stream = id, "renegotiated: new capture session");
             }
             d.negotiated = true;
@@ -953,6 +1040,12 @@ impl Ctx {
         if d.in_flight.is_some_and(|(s, _)| s == slot_id) {
             d.in_flight = None;
         }
+        if d.held.as_ref().is_some_and(|h| h.slot == slot_id) {
+            d.held = None;
+        }
+        if d.spare.is_some_and(|(s, _)| s == slot_id) {
+            d.spare = None;
+        }
     }
 
     /// Starts the next capture if the stream wants one and can take it.
@@ -985,26 +1078,36 @@ impl Ctx {
                     }
                 }
             }
-            if !d.streaming || d.in_flight.is_some() || d.step.is_none() || d.slots.is_empty() {
+            if !d.streaming || d.step.is_none() || d.slots.is_empty() {
                 return;
             }
-            let interval = Duration::from_secs_f64(1.0 / f64::from(self.settings.max_fps));
-            if let Some(last) = d.last_frame {
-                let next = last + interval;
-                if Instant::now() < next {
-                    self.ticker.at(next);
-                    return;
+            // A frame held back for which no newer one came: it goes now.
+            match d.held.as_ref().map(|h| h.rescue_at) {
+                Some(at) if monotonic_ns() >= at => {
+                    let held = d.held.take().expect("a held frame");
+                    if let Some(stream) = entry.stream.borrow().clone() {
+                        d.stats.rescued += 1;
+                        Self::send(id, &mut d, &stream, held.raw, &held.info, held.pts);
+                    }
                 }
+                Some(at) => self.ticker.at(instant_at(at)),
+                None => {}
             }
-            (d.session, d.capture.clone())
+            if d.in_flight.is_some() {
+                return;
+            }
+            (d.session, d.capture.clone(), d.spare.take())
         };
-        let (session, capture) = session;
+        let (session, capture, spare) = session;
         let Some(stream) = entry.stream.borrow().clone() else {
             return;
         };
-        // SAFETY: the stream is connected; a dequeued buffer stays ours
-        // until queued again.
-        let raw = unsafe { stream.dequeue_raw_buffer() };
+        let raw = match spare {
+            Some((_, raw)) => raw,
+            // SAFETY: the stream is connected; a dequeued buffer stays ours
+            // until queued again.
+            None => unsafe { stream.dequeue_raw_buffer() },
+        };
         if raw.is_null() {
             self.ticker.at(Instant::now() + Duration::from_millis(4));
             return;
@@ -1051,21 +1154,37 @@ impl Ctx {
         let Some(stream) = entry.stream.borrow().clone() else {
             return;
         };
-        let mut retry = None;
-        match result {
-            FrameResult::Ready(info) => {
-                let mut d = entry.data.borrow_mut();
-                d.seq += 1;
-                let size = d.negotiator.as_ref().map(|n| n.size()).unwrap_or_default();
-                // SAFETY: the buffer was dequeued by us and is not queued.
-                unsafe { fill(raw, &info, d.seq, size) };
-                if let Some(c) = d.cursor.as_mut() {
-                    // SAFETY: as above.
-                    unsafe { fill_cursor(raw, c) };
-                    c.dirty = false;
-                    c.last_sent = Some(Instant::now());
+        let retry = match result {
+            FrameResult::Ready(mut info) => {
+                {
+                    let mut d = entry.data.borrow_mut();
+                    let now = monotonic_ns();
+                    let pts = info.presentation_ns.unwrap_or(now);
+                    if let Some(old) = d.held.take() {
+                        // Replaced before it went: the consumer saw
+                        // neither, so this frame carries both damages.
+                        info.damage = merge_damage(&old.info.damage, &info.damage);
+                        d.spare = Some((old.slot, old.raw));
+                        d.stats.replaced += 1;
+                    }
+                    if d.pacer.due(pts) {
+                        Self::send(id, &mut d, &stream, raw, &info, pts);
+                    } else {
+                        let rescue_at = now + 2 * d.pacer.interval().as_nanos() as u64;
+                        self.ticker.at(instant_at(rescue_at));
+                        d.held = Some(HeldFrame {
+                            slot: slot_id,
+                            raw,
+                            info,
+                            pts,
+                            rescue_at,
+                        });
+                    }
                 }
-                d.last_frame = Some(Instant::now());
+                // The next frame at once: limen serves it with the source's
+                // next changed frame.
+                self.kick(id);
+                return;
             }
             FrameResult::Failed(reason) => {
                 tracing::debug!(stream = id, ?reason, "capture failed");
@@ -1108,20 +1227,48 @@ impl Ctx {
                     FailReason::BufferConstraints => {
                         let now = Instant::now();
                         entry.data.borrow_mut().awaiting_constraints = Some(now);
-                        retry = Some(now + CONSTRAINTS_WAIT);
+                        now + CONSTRAINTS_WAIT
                     }
-                    FailReason::Unknown => {
-                        retry = Some(Instant::now() + Duration::from_millis(16));
-                    }
+                    FailReason::Unknown => Instant::now() + Duration::from_millis(16),
                 }
             }
-        }
+        };
         // SAFETY: the buffer is ours and goes back to the stream once.
         unsafe { stream.queue_raw_buffer(raw) };
-        match retry {
-            Some(at) => self.ticker.at(at),
-            None => self.kick(id),
+        self.ticker.at(retry);
+    }
+
+    /// Fills in a captured frame (chunk, header, damage, cursor) and queues
+    /// it.
+    fn send(
+        id: u64,
+        d: &mut StreamData,
+        stream: &Stream,
+        raw: *mut pw_sys::pw_buffer,
+        info: &FrameInfo,
+        pts: u64,
+    ) {
+        d.seq += 1;
+        let size = d.negotiator.as_ref().map(|n| n.size()).unwrap_or_default();
+        // SAFETY: the buffer was dequeued by us and is not queued.
+        unsafe { fill(raw, info, d.seq, size) };
+        if let Some(c) = d.cursor.as_mut() {
+            // SAFETY: as above.
+            unsafe { fill_cursor(raw, c) };
+            c.dirty = false;
+            c.last_sent = Some(Instant::now());
         }
+        d.pacer.record(pts);
+        // SAFETY: the buffer is ours and goes back to the stream once.
+        unsafe { stream.queue_raw_buffer(raw) };
+        let latency = monotonic_ns().saturating_sub(pts);
+        tracing::trace!(
+            stream = id,
+            seq = d.seq,
+            latency_us = latency / 1000,
+            "frame queued"
+        );
+        d.stats.sent(id, latency);
     }
 
     /// What the cursor session said.
@@ -1237,9 +1384,9 @@ impl Ctx {
         let Some(entry) = self.entry(id) else {
             return;
         };
-        let interval = Duration::from_secs_f64(1.0 / f64::from(self.settings.max_fps));
         {
             let d = entry.data.borrow();
+            let interval = d.pacer.interval();
             let Some(c) = d.cursor.as_ref() else {
                 return;
             };
@@ -1517,6 +1664,25 @@ unsafe fn fill_cursor(raw: *mut pw_sys::pw_buffer, c: &CursorMeta) {
                 (*bitmap).offset = 0;
             }
         }
+    }
+}
+
+/// The damage of two frames, the second replacing the first before it went
+/// (empty means the whole buffer).
+fn merge_damage(first: &[[i32; 4]], second: &[[i32; 4]]) -> Vec<[i32; 4]> {
+    if first.is_empty() || second.is_empty() {
+        return Vec::new();
+    }
+    first.iter().chain(second).copied().collect()
+}
+
+/// The `Instant` of a monotonic time in nanoseconds.
+fn instant_at(ns: u64) -> Instant {
+    let now = monotonic_ns();
+    if ns >= now {
+        Instant::now() + Duration::from_nanos(ns - now)
+    } else {
+        Instant::now()
     }
 }
 

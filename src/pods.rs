@@ -219,6 +219,33 @@ pub fn parse_format(pod: &Pod) -> Result<ChosenFormat, FormatError> {
     })
 }
 
+/// The most frames a second the consumer's `Format` allows
+/// (`maxFramerate`; a variable rate, `framerate` 0/1, is what the portal
+/// offers), if it says.
+pub fn max_framerate(pod: &Pod) -> Option<f64> {
+    let (_, Value::Object(object)) = PodDeserializer::deserialize_any_from(pod.as_bytes()).ok()?
+    else {
+        return None;
+    };
+    let fraction = object
+        .properties
+        .iter()
+        .find(|p| p.key == spa_sys::SPA_FORMAT_VIDEO_maxFramerate)
+        .and_then(|p| match &p.value {
+            Value::Fraction(f) => Some(*f),
+            Value::Choice(ChoiceValue::Fraction(Choice(_, c))) => Some(match c {
+                ChoiceEnum::None(f)
+                | ChoiceEnum::Range { default: f, .. }
+                | ChoiceEnum::Step { default: f, .. }
+                | ChoiceEnum::Enum { default: f, .. }
+                | ChoiceEnum::Flags { default: f, .. } => *f,
+            }),
+            _ => None,
+        })?;
+    (fraction.num > 0 && fraction.denom > 0)
+        .then(|| f64::from(fraction.num) / f64::from(fraction.denom))
+}
+
 /// `1 << SPA_DATA_*` for a buffer kind.
 pub fn data_type_mask(kind: BufferKind) -> i32 {
     let bit = match kind {
@@ -375,6 +402,16 @@ mod tests {
                 modifier: None
             }
         );
+    }
+
+    #[test]
+    fn the_offered_frame_rate_reads_back() {
+        let offer = FormatOffer {
+            format: PixelFormat::Xrgb8888,
+            modifiers: None,
+        };
+        let bytes = enum_format(&offer, (640, 480), 30);
+        assert_eq!(max_framerate(as_pod(&bytes)), Some(30.0));
     }
 
     #[test]
