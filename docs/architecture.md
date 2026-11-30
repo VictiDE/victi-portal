@@ -14,12 +14,13 @@ Applications ask `xdg-desktop-portal` for things Wayland does not give them dire
 | `org.freedesktop.impl.portal.Inhibit` | `victi-portal` | done: suspend and idle (logind, limen's idle inhibitor); logout and user switch have nothing to hold them; monitors hear the lock |
 | `org.freedesktop.impl.portal.Wallpaper` | `victi-portal` | done: copied, previewed, handed to `victi-shell msg wallpaper set` (see Wallpaper below for the arguments) |
 | `org.freedesktop.impl.portal.Settings` (version 2) | `victi-portal` | done: `ReadAll`, `Read`, `SettingChanged`; colour scheme, accent, contrast, reduced motion, and the `org.gnome.desktop.interface` keys that map (below) |
+| `org.freedesktop.ScreenSaver`, `org.freedesktop.PowerManagement.Inhibit` (not portals: the session bus's older APIs) | `victi-portal` | done: `Inhibit`/`UnInhibit` for programs outside a sandbox, held as `Inhibit`'s idle and suspend (see Inhibit) |
 | `org.freedesktop.impl.portal.Notification` | `xdg-desktop-portal-gtk` | it sends to `org.freedesktop.Notifications`: the shell's notifications (tested) |
 | `org.freedesktop.impl.portal.RemoteDesktop` | nobody | designed below: needs a virtual pointer in limen |
 | `org.freedesktop.impl.portal.GlobalShortcuts` | nobody | designed below: needs metator to bind keys for applications |
 | `FileChooser` and the rest | `xdg-desktop-portal-gtk` | `data/victi-portals.conf` routes them |
 
-The bus name is `org.freedesktop.impl.portal.desktop.victi`, the object `/org/freedesktop/portal/desktop`; the shell's interface (`org.victi.portal.Captures1`) is at `/org/victi/portal` on the same name. xdg-desktop-portal finds the backend through `data/victi.portal` and chooses it through `data/victi-portals.conf` (`XDG_CURRENT_DESKTOP=victi`). The process is started by D-Bus activation through its systemd user unit (`data/victi-portal.service`).
+The bus name is `org.freedesktop.impl.portal.desktop.victi`, the object `/org/freedesktop/portal/desktop`; the shell's interface (`org.victi.portal.Captures1`) is at `/org/victi/portal` on the same name. The same connection also asks for `org.freedesktop.ScreenSaver`, `org.freedesktop.PowerManagement` and `org.freedesktop.PowerManagement.Inhibit` (see Inhibit). xdg-desktop-portal finds the backend through `data/victi.portal` and chooses it through `data/victi-portals.conf` (`XDG_CURRENT_DESKTOP=victi`). The process is started by D-Bus activation through its systemd user unit (`data/victi-portal.service`).
 
 ## Connections, made when needed
 
@@ -55,6 +56,7 @@ victi-portal/
       screenshot.rs Screenshot, PickColor
       access.rs     AccessDialog
       inhibit.rs    Inhibit, CreateMonitor, StateChanged
+      screensaver.rs org.freedesktop.ScreenSaver, org.freedesktop.PowerManagement.Inhibit
       wallpaper.rs  SetWallpaperURI
       captures.rs   org.victi.portal.Captures1 (the shell's view)
       session.rs    Session and Request objects
@@ -72,6 +74,7 @@ victi-portal/
     backend.rs      the Backend trait (the screen as D-Bus needs it); LimenBackend, lazy
     capture.rs      the Wayland client of limen, on its own thread; cursor sessions
     stream.rs       PipeWire producer streams, on their own thread; the cursor meta
+    pacing.rs       when a captured frame may go (the stream's frame rate)
     negotiate.rs    format and modifier negotiation (pure logic)
     pods.rs         SPA pods: EnumFormat, Format, Buffers, Meta (header, damage, cursor)
     alloc.rs        dmabufs from GBM on the device limen names
@@ -104,10 +107,18 @@ Threads: zbus runs the D-Bus objects on its executor; `capture` owns the Wayland
 2. `Start` chooses the sources: the restore data first, if its grant still exists and every source in it is found again; else it asks the `Ui` (the picker; only with `unattended`, the configured choice). `types` and `multiple` are honoured. While the session is locked `Start` fails, restored or not.
 3. For each source, `stream` opens a capture session and, on its first constraints, a PipeWire stream (`Video/Source`, a driver, allocating its own buffers) that offers the formats limen can fill. `Start` answers with each stream's node id, size, source type and, for outputs, position; with "remember" also `persist_mode` and `restore_data`, without it `persist_mode` 0.
 4. A consumer links (through the restricted PipeWire connection the frontend hands out with `OpenPipeWireRemote`) and picks a format; buffers are allocated and each is also registered with limen as a `wl_buffer` of the session.
-5. While the stream is streaming: dequeue a free buffer, ask limen to capture into it, and on `ready` fill in the chunk, the header metadata (presentation time from limen, sequence number), video damage and, in cursor mode metadata, the cursor, and queue it. The next capture is asked for at once; limen answers when the source changes, so an unchanged screen sends no frames. `max_framerate` caps the rate.
+5. While the stream is streaming: dequeue a free buffer, ask limen to capture into it, and on `ready` fill in the chunk, the header metadata (presentation time from limen, sequence number), video damage and, in cursor mode metadata, the cursor, and queue it. The next capture is asked for at once; limen answers when the source changes, so an unchanged screen sends no frames. `max_framerate` caps the rate (below).
 6. When the application ends the session (`Session.Close`), its streams stop. When the source goes away (the window closes, the output is unplugged, limen stops the session or goes away, PipeWire goes away), the stream ends, the `Session` emits `Closed` and is removed. The shell can end it too (`Captures1.Stop`).
 
 A consumer that links again or picks another format gets new buffers and a new capture session, so its first frame comes at once even if the screen does not change.
+
+### Pacing
+
+limen serves a capture request with the source's next changed frame after the request, and a session has one frame in flight. So the portal asks for the next frame the moment one is ready, and decides afterwards, on the frame's presentation time, whether it goes (`pacing.rs`): no more often than the stream's rate, `max_framerate` or the consumer's `maxFramerate` if lower. The rule is niri's: a frame goes when it is at least one interval after the last one that went, and the last one's time is kept on an ideal grid while frames come within an interval of it, so a 59.95 Hz output cast at 60 does not drift, and a 144 Hz one goes at 60 on average without bursts; the allowance is an eighth of an interval, as limen's presentation times are when it made the frame and wander by its loop. A frame that comes too soon is held: the next frame replaces it (and carries both damages), and if none comes within two intervals (the source stopped changing) it goes all the same, so the consumer is never left with an old picture. Nothing is sent while the source does not change: browsers and OBS keep the last frame.
+
+Until 2026-11-30 the next capture was asked for only one interval after the last frame *arrived*; since the frame that serves a request is the one after it, a changing 60 Hz output went at about 25 to 30 frames a second (`tests/pacing.rs` on the RTX 4060: 24 to 29 of limen's 52 to 56; on lavapipe 20 to 23 of 57), and now at limen's rate (53 to 57 of 55 to 57, 97 % to 99 % of its frames, with 3 to 5 ms from limen's presentation time to the consumer). What remains is limen's: when copying a frame takes longer than a refresh (lavapipe on a busy machine: 30 to 200 ms), the frames rendered meanwhile cannot be captured, since `ext-image-copy-capture` allows one frame per session at a time.
+
+The stream logs at debug level every 5 s its rate, the time from presentation to queueing (average and maximum), and how many frames were replaced or held back (`VICTI_PORTAL_LOG=victi_portal::stream=debug`; each frame at trace).
 
 ## Formats and modifiers
 
@@ -260,7 +271,20 @@ Each property sends `org.freedesktop.DBus.Properties.PropertiesChanged` (with it
 | 1 logout | nothing: ending the session is victi-session's, which has no inhibitor |
 | 2 user switch | nothing: logind has none for it, and VictiDE has no switcher |
 
-The logind bus is the system bus, or `VICTI_PORTAL_LOGIND_BUS`. A part that cannot be taken is logged and the rest is held. `CreateMonitor` makes a session that hears `StateChanged` with `screensaver-active` (logind's `LockedHint`: on its change signal while a monitor is open, and looked at every 30 s all the same; every two seconds when no signal can be had) and `session-state` 1 (running: nothing in VictiDE asks applications whether the session may end, so `QueryEndResponse` has nothing to answer).
+The logind bus is the system bus, or `VICTI_PORTAL_LOGIND_BUS`. A part that cannot be taken is logged and the rest is held.
+
+### For programs outside a sandbox: `org.freedesktop.ScreenSaver`
+
+Browsers and players that are not sandboxed (Chromium, Electron, Firefox, VLC, mpv, SDL) do not use the portal: they call `org.freedesktop.ScreenSaver.Inhibit(application, reason)` on the session bus, and some `org.freedesktop.PowerManagement.Inhibit.Inhibit`. The portal serves both (`dbus/screensaver.rs`, adapted from niri) on its own connection, under their own bus names:
+
+| Interface, objects | Holds |
+|---|---|
+| `org.freedesktop.ScreenSaver` at `/org/freedesktop/ScreenSaver` and `/ScreenSaver` | idle: what `Inhibit`'s flag 8 holds (logind's `idle` lock, limen's idle inhibitor) |
+| `org.freedesktop.PowerManagement.Inhibit` at `/org/freedesktop/PowerManagement/Inhibit` (names `org.freedesktop.PowerManagement` and `org.freedesktop.PowerManagement.Inhibit`) | suspend: logind's `sleep` lock; `HasInhibit` and `HasInhibitChanged` |
+
+`Inhibit` answers a cookie (from 1) that holds until `UnInhibit(cookie)` from the same connection (another connection is refused) or until the caller leaves the bus (`NameOwnerChanged`). A connection holds at most 16 cookies per interface. logind's lock is taken in the application's name with its reason, so `loginctl` and the shell's session menu (which reads logind's inhibitors) say who holds it. victi-lock's idle lock listens to `ext-idle-notify-v1`, which limen holds back while the idle inhibitor's surface is drawn; turning monitors off for idleness, which VictiDE does not do yet, is to listen to the same notification and so will honour it.
+
+The names are asked for without replacing an owner and without allowing replacement: if another program serves them (a screensaver daemon of the user's), the portal says so once in its log, serves the portal all the same, and gets the name from the bus's queue when that program lets go. They are served from the start of the session: victi-session's launcher starts the portal with the session (it is not only D-Bus activated), so there is no D-Bus service file for them; one would also start the portal in other desktops that leave the names free. `CreateMonitor` makes a session that hears `StateChanged` with `screensaver-active` (logind's `LockedHint`: on its change signal while a monitor is open, and looked at every 30 s all the same; every two seconds when no signal can be had) and `session-state` 1 (running: nothing in VictiDE asks applications whether the session may end, so `QueryEndResponse` has nothing to answer).
 
 ## Wallpaper
 
@@ -313,7 +337,9 @@ Global shortcuts are the window manager's: metator binds keys through limen (`li
 - `tests/atspi.rs`: the picker on headless limen with AT-SPI's bus launcher on the test's private bus: a dialog "Share your screen" with its tabs (`page tab`), cards and buttons, no picture's path told, the focused node following the portal's focus (the first card, Tab to Cancel and Share, Shift+Tab back), and Cancel pressed through AT-SPI (`tests/atspi.py`, scaena's assistive-technology side) cancelling the request; then the Access dialog with Deny focused, Tab to Allow, and Deny pressed through AT-SPI denying. Skipped without dbus-daemon, at-spi-bus-launcher or python3 with Atspi.
 - `tests/access.rs`: through the real frontend, `org.freedesktop.portal.Screenshot` asks our Access: granted with the keyboard, denied with Escape and with Enter on Deny (dark, light, high contrast), refused while a fake logind says the session is locked.
 - `tests/cursor.rs`: cursor mode metadata: the pointer's position and limen's 14 × 20 arrow in the cursor meta, and cursor-only buffers when only the pointer moves.
-- `tests/inhibit.rs`: through the real frontend with a fake logind: `sleep:idle` held with the reason, no idleness for an `ext-idle-notify-v1` client while inhibited and idleness after the request is closed, a monitor hearing the lock.
+- `tests/inhibit.rs`: through the real frontend with a fake logind: `sleep:idle` held with the reason, no idleness for an `ext-idle-notify-v1` client while inhibited and idleness after the request is closed, a monitor hearing the lock. Then `org.freedesktop.ScreenSaver` from a program on the bus: logind's `idle` lock in its name, no idleness while held, both let go when the program leaves the bus; `PowerManagement` holding `sleep`.
+- `tests/screensaver.rs`: the two APIs on a private bus with a fake inhibitor: cookies, two callers, `UnInhibit` refused to another connection, a caller leaving, the limit per caller, `HasInhibit`; the name already served by another program (the portal starts, says so once, and takes the name when it is let go).
+- `tests/pacing.rs`: an animating window on headless limen at 60 Hz, cast as an output and as a window (shm; on the GPU dmabuf too): 90 % or more of the frames limen rendered, 55 a second when limen rendered 56 or more (when limen's copies take less than a frame; otherwise that the next frame is limen's next one), none while the window is still; the rates, intervals and latency are printed.
 - `tests/wallpaper.rs`: through the real frontend: set (copied, handed to a stand-in command), previewed in the dialog and cancelled, and failing without the command; then with the real shell (`victi-shell` and scaena's release builds next to this checkout, or `VICTI_SHELL_BIN` and `VICTI_SCAENA_BIN`; skipped without them): `background` and `both` shown on screen (checked on limen's picture), `lockscreen` alone failing with the picture kept.
 - `tests/notification.rs`: Notification through the frontend and xdg-desktop-portal-gtk to a stand-in `org.freedesktop.Notifications`.
 - `tests/consent.rs`: through the real frontend with the scenes and `source` set (but not `unattended`): a cast, an interactive screenshot and `PickColor` each show the portal's dialog and Escape answers 1 with nothing captured or written; Enter pressed the moment the picker appears is ignored; a non-interactive screenshot shows our Access, and Escape denies it; a direct call from another process is refused; while locked every one of them fails and no dialog opens.

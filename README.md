@@ -2,10 +2,10 @@
 
 The VictiDE backend for `xdg-desktop-portal`: screen sharing and screenshots through PipeWire, the "what to share" picker, the Access dialog, inhibiting suspend and idleness, the wallpaper, and theme information for applications.
 
-- License: GPL-3.0
+- License: GPL-3.0-only; parts adapted from niri, see [THIRD-PARTY.md](THIRD-PARTY.md)
 - Design: [docs/architecture.md](docs/architecture.md)
 
-Status: `ScreenCast` (outputs and windows chosen in a picker, dmabuf or shared memory, the cursor hidden, embedded or as metadata, restore tokens the user can take back) and `Screenshot` (a screen, a window or an area chosen interactively; `PickColor` under a loupe) work against limen; `Access` is a dialog of the portal's; `Inhibit` holds suspend and idleness; `Wallpaper` hands the picture to the shell (`victi-shell msg wallpaper set`; tested with the real shell); `Settings` (colour scheme, accent colour, contrast, reduced motion, fonts and cursor from `victi.toml` and `limen.toml`, live) works. The dialogs are scaena scenes in the shell's design. `RemoteDesktop` and `GlobalShortcuts` are designed, not served: they need limen and metator first. PipeWire and limen are connected when needed and again after they restart. The shell sees and stops captures through `org.victi.portal.Captures1`.
+Status: `ScreenCast` (outputs and windows chosen in a picker, dmabuf or shared memory, the cursor hidden, embedded or as metadata, restore tokens the user can take back) and `Screenshot` (a screen, a window or an area chosen interactively; `PickColor` under a loupe) work against limen; `Access` is a dialog of the portal's; `Inhibit` holds suspend and idleness, and so do `org.freedesktop.ScreenSaver` and `org.freedesktop.PowerManagement.Inhibit` for programs outside a sandbox (browsers, players), served on the same connection; `Wallpaper` hands the picture to the shell (`victi-shell msg wallpaper set`; tested with the real shell); `Settings` (colour scheme, accent colour, contrast, reduced motion, fonts and cursor from `victi.toml` and `limen.toml`, live) works. The dialogs are scaena scenes in the shell's design. `RemoteDesktop` and `GlobalShortcuts` are designed, not served: they need limen and metator first. A cast carries every frame of a changing source up to `max_framerate` (`tests/pacing.rs`: 97 % or more of the frames headless limen rendered at 60 Hz, as long as its copies take less than a frame), and nothing while it is still. PipeWire and limen are connected when needed and again after they restart. The shell sees and stops captures through `org.victi.portal.Captures1`.
 
 ## Install
 
@@ -61,7 +61,7 @@ The directory is `--config-dir DIR`, else `VICTI_CONFIG_DIR`, else `~/.config/vi
 # unattended = true             # ask nobody: any application can capture the screen unseen (kiosks, tests only)
 # source = "output:HDMI-A-1"    # with unattended: what a cast shares, output[:NAME], window[:APP_ID], comma-separated
 screenshot_dir = "~/Pictures/Screenshots"
-max_framerate = 60
+max_framerate = 60              # at most this many frames a second per cast (fewer if the consumer asks)
 dmabuf = true
 access = "ask"                  # or "deny"; "grant" only with unattended
 indicator = "victi-shell msg bar capture"   # run with on|off when capturing starts or stops ("" for nothing)
@@ -74,8 +74,8 @@ wallpaper = "victi-shell msg wallpaper set" # run with PATH background|lockscree
 
 ```sh
 cargo test                                    # unit tests, D-Bus tests (also Settings), data files, Settings through the real xdg-desktop-portal
-LIMEN_BIN=/path/to/limen cargo test           # also end to end with headless limen: the dialogs, Access, Inhibit, Wallpaper,
-                                              # the cursor meta, robustness, Notification through xdg-desktop-portal-gtk, zenity
+LIMEN_BIN=/path/to/limen cargo test           # also end to end with headless limen: the dialogs, Access, Inhibit and ScreenSaver, Wallpaper,
+                                              # the cursor meta, cast pacing, robustness, Notification through xdg-desktop-portal-gtk, zenity
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json LIMEN_BIN=... cargo test   # the dialogs' scenes on software Vulkan
 LIMEN_TEST_GPU=hardware LIMEN_BIN=... cargo test   # limen and the scenes on the GPU: dmabuf streams too
 ```
