@@ -9,6 +9,7 @@
 
 #![allow(dead_code)]
 
+pub mod animate;
 pub mod frontend;
 pub mod limen;
 pub mod lock;

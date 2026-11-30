@@ -275,6 +275,8 @@ pub struct Seen {
     pub last: Option<(Vec<u8>, usize)>,
     pub times: Vec<Instant>,
     pub pts: Vec<i64>,
+    /// When each frame came, on the monotonic clock (as `pts`).
+    pub received_ns: Vec<i64>,
     /// Cursor metas seen: position, and the bitmap's size if it had one.
     pub cursors: Vec<CursorSeen>,
     /// Buffers that carried the cursor and no picture.
@@ -403,6 +405,7 @@ pub fn consume_with(
                 s.frames += 1;
                 s.times.push(Instant::now());
                 s.pts.push(pts);
+                s.received_ns.push(monotonic_ns());
                 if dmabuf {
                     s.dmabuf_frames += 1;
                 }
@@ -527,6 +530,13 @@ pub fn consume_with(
         mainloop.run();
         let _ = stream.disconnect();
     })
+}
+
+/// `CLOCK_MONOTONIC` in nanoseconds, the clock of limen's presentation
+/// times.
+pub fn monotonic_ns() -> i64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    t.tv_sec * 1_000_000_000 + t.tv_nsec
 }
 
 pub fn decode(seen: &Seen) -> RgbaImage {
