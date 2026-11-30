@@ -3107,6 +3107,7 @@ dependencies = [
  "anyhow",
  "async-io",
  "drm-fourcc",
+ "enumflags2",
  "futures-channel",
  "futures-core",
  "futures-lite",

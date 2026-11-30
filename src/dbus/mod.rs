@@ -5,6 +5,9 @@
 //! - [`screenshot`][]: `org.freedesktop.impl.portal.Screenshot` (version 2)
 //! - [`settings`][]: `org.freedesktop.impl.portal.Settings` (version 2)
 //! - [`session`][]: the `Session` and `Request` objects those create
+//! - [`screensaver`][]: `org.freedesktop.ScreenSaver` and
+//!   `org.freedesktop.PowerManagement.Inhibit` for unsandboxed programs,
+//!   under their own bus names on the same connection
 //!
 //! `RemoteDesktop` (input injection) is not served yet.
 
@@ -12,6 +15,7 @@ pub mod access;
 pub mod captures;
 pub mod inhibit;
 pub mod screencast;
+pub mod screensaver;
 pub mod screenshot;
 pub mod session;
 pub mod settings;
@@ -351,5 +355,7 @@ pub async fn serve_with(
         )
         .detach();
     let _ = portal.connection.set(conn.clone());
+    // The older inhibit APIs of the session bus, held as Inhibit holds.
+    screensaver::serve(&conn, Arc::clone(&portal.inhibitor)).await;
     Ok((conn, portal))
 }
