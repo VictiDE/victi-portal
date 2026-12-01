@@ -893,6 +893,8 @@ fn run_sources(
     stage.expose(words.0);
     let mut keyboard = Keyboard::default();
     let mut arming = Arming::new();
+    // A touchpad's finger travel short of a whole row of the grid.
+    let mut finger_travel = 0.0;
     let outcome = loop {
         if ctx.cancel.is_cancelled() {
             break None;
@@ -913,6 +915,17 @@ fn run_sources(
         for input in &inputs {
             match input {
                 Input::Wheel { notches, .. } => dialog.scroll(notches.signum() as i32),
+                Input::Fingers { dy, stop, .. } => {
+                    let pitch = card_pitch(appearance.font_size);
+                    let (rows, rest) = finger_rows(finger_travel, *dy, pitch);
+                    finger_travel = rest;
+                    if rows != 0 {
+                        dialog.scroll(rows);
+                    }
+                    if *stop {
+                        finger_travel = 0.0;
+                    }
+                }
                 Input::Closed { .. } => anyhow::bail!("the compositor closed the picker"),
                 Input::Configured { layer: l } if *l == layer => {
                     if let (Some(new), Some(s)) = (overlay.layer(layer).size, sheet.as_ref()) {
@@ -1651,9 +1664,46 @@ impl Ui for ScenePicker {
     }
 }
 
+/// The height of a row of the picker's grid in logical pixels: a card and
+/// the gap under it, as picker.scn lays them out (`card_h + gap`: a 108 px
+/// thumbnail, 44 px for its name, `space_2` above and below, `space_3`
+/// between rows, all growing with the font size, `ui = font_size / 11`).
+fn card_pitch(font_size: f64) -> f64 {
+    (108.0 + 44.0 + 2.0 * 8.0 + 12.0) * (font_size / 11.0)
+}
+
+/// A touchpad's fingers move the grid a row for every row they travel: what
+/// came (`dy`, pixels, down positive) added to what was short of a row
+/// before, as whole rows and what is left. A turn the other way starts again
+/// from nothing.
+fn finger_rows(travel: f64, dy: f64, pitch: f64) -> (i32, f64) {
+    let sum = if travel * dy < 0.0 { dy } else { travel + dy };
+    let rows = (sum / pitch).trunc();
+    (rows as i32, sum - rows * pitch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fingers_move_the_grid_a_row_for_every_row_they_travel() {
+        let pitch = card_pitch(11.0);
+        assert_eq!(pitch, 180.0);
+        assert_eq!(card_pitch(16.5), 270.0);
+        // Twenty parts of 10 px: one row at the eighteenth, 20 px left.
+        let (mut travel, mut rows) = (0.0, 0);
+        for _ in 0..20 {
+            let (r, rest) = finger_rows(travel, 10.0, pitch);
+            rows += r;
+            travel = rest;
+        }
+        assert_eq!((rows, travel), (1, 20.0));
+        // A whole fling at once: as many rows as it is worth.
+        assert_eq!(finger_rows(0.0, 400.0, pitch), (2, 40.0));
+        // The other way starts again from nothing.
+        assert_eq!(finger_rows(20.0, -190.0, pitch), (-1, -10.0));
+    }
 
     #[test]
     fn the_pictures_folder_is_new_and_ours_alone() {

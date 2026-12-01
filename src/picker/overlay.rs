@@ -118,6 +118,14 @@ pub enum Input {
         layer: usize,
         notches: f64,
     },
+    /// Fingers on a touchpad (or another device that moves with the hand)
+    /// scrolling: logical pixels, positive downwards; `stop` when they are
+    /// lifted (`axis_stop`).
+    Fingers {
+        layer: usize,
+        dy: f64,
+        stop: bool,
+    },
     /// The layer got a (new) size.
     Configured {
         layer: usize,
@@ -184,6 +192,10 @@ pub struct Wl {
     pointer_serial: u32,
     pointer: Option<WlPointer>,
     keyboard: Option<WlKeyboard>,
+    /// The pointer frame being read scrolls with the hand (`axis_source`
+    /// finger or continuous): its `axis` values are pixels to follow, not a
+    /// wheel's.
+    axis_follows: bool,
 }
 
 struct Globals {
@@ -229,6 +241,7 @@ impl Overlay {
             pointer_serial: 0,
             pointer: None,
             keyboard: None,
+            axis_follows: false,
         };
         let g = bind(&list, &qh)?;
         for global in list.contents().clone_list() {
@@ -818,6 +831,40 @@ impl Dispatch<WlPointer, ()> for Wl {
                     });
                 }
             }
+            wl_pointer::Event::AxisSource {
+                axis_source: WEnum::Value(source),
+            } => {
+                state.axis_follows = matches!(
+                    source,
+                    wl_pointer::AxisSource::Finger | wl_pointer::AxisSource::Continuous
+                );
+            }
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value,
+                ..
+            } if state.axis_follows => {
+                if let Some(layer) = state.pointer_layer {
+                    state.inbox.inputs.push(Input::Fingers {
+                        layer,
+                        dy: value,
+                        stop: false,
+                    });
+                }
+            }
+            wl_pointer::Event::AxisStop {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                ..
+            } if state.axis_follows => {
+                if let Some(layer) = state.pointer_layer {
+                    state.inbox.inputs.push(Input::Fingers {
+                        layer,
+                        dy: 0.0,
+                        stop: true,
+                    });
+                }
+            }
+            wl_pointer::Event::Frame => state.axis_follows = false,
             wl_pointer::Event::AxisDiscrete {
                 axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
                 discrete,
