@@ -420,6 +420,12 @@ impl Keyboard {
                         stage.instance.keyboard_focus(s, has);
                     }
                     if !has {
+                        // `wl_keyboard.leave`: the modifiers held are let go
+                        // in scaena's keys until the compositor says them
+                        // again after the next enter, so a Shift held as the
+                        // picker lost the keyboard is not held when it comes
+                        // back (scaena's victi/library.md, "Input").
+                        stage.host.keyboard_left();
                         self.held = None;
                     }
                 }
