@@ -3,6 +3,10 @@
 //! when xdg-desktop-portal needs it, inside a VictiDE session
 //! (`WAYLAND_DISPLAY` names limen).
 
+// The same file in every VictiDE program: never reformatted here (see its head).
+#[rustfmt::skip]
+mod victi_version;
+
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -78,7 +82,7 @@ fn main() -> anyhow::Result<()> {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "usage: victi-portal [--config-dir DIR]\n\nServes {} on the session bus for xdg-desktop-portal.\n\
+                    "usage: victi-portal [--config-dir DIR] | --version\n\nServes {} on the session bus for xdg-desktop-portal.\n\
                      DIR holds victi.toml and limen.toml (the theme), and portal.toml; default\n\
                      $VICTI_CONFIG_DIR, else ~/.config/victi.\n\
                      The dialogs' scenes: $VICTI_SCENES/portal/, else PREFIX/share/victi/scenes/portal/,\n\
@@ -90,6 +94,10 @@ fn main() -> anyhow::Result<()> {
                      VICTI_PORTAL_LOG.",
                     dbus::BUS_NAME
                 );
+                return Ok(());
+            }
+            "--version" => {
+                println!("{}", victi_version::line("victi-portal"));
                 return Ok(());
             }
             "--config-dir" => {
