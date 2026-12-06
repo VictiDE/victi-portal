@@ -12,7 +12,8 @@
 //! Each dialog runs on a thread of its own with a Wayland connection of its
 //! own, and dialogs come one at a time: a second request waits for the
 //! first to be answered (or for its own cancellation). The theme is
-//! `victi.toml`'s, read at each dialog, as the Settings portal serves it.
+//! `victi.toml`'s, read at each dialog, as the Settings portal serves it,
+//! and so is the look whose style the dialogs wear ([`super::look`]).
 //!
 //! The scenes are found in `$VICTI_SCENES/portal/` (the shell's scenes, as
 //! the session launcher names them; the scenes import the shell's `lib/`),
@@ -188,8 +189,34 @@ impl Ctx {
         }
     }
 
-    fn scene(&self, name: &str) -> PathBuf {
-        self.settings.scenes.join("portal").join(name)
+    /// The dialog `name` on `overlay`, in the look's style (`super::look`);
+    /// in its own if the restyled one does not start.
+    fn open_stage(
+        &self,
+        overlay: &Overlay,
+        name: &str,
+        appearance: &Appearance,
+    ) -> anyhow::Result<Stage> {
+        let own = &self.settings.scenes;
+        let id = self
+            .settings
+            .config_dir
+            .as_deref()
+            .and_then(|d| victi_config::load_dir::<victi_config::SharedConfig>(d).ok())
+            .map(|c| c.look.id)
+            .unwrap_or_default();
+        let styled = if id.is_empty() {
+            own.clone()
+        } else {
+            super::look::scenes_for(own, &id)
+        };
+        if styled != *own {
+            match Stage::open(overlay, &styled.join("portal").join(name), appearance) {
+                Ok(stage) => return Ok(stage),
+                Err(e) => tracing::warn!("{e:#}; the dialog in its own style"),
+            }
+        }
+        Stage::open(overlay, &own.join("portal").join(name), appearance)
     }
 
     /// Each output's frame now, before anything of ours is shown.
@@ -843,7 +870,7 @@ fn run_sources(
         .layer(layer)
         .size
         .context("the overlay was closed at once")?;
-    let mut stage = Stage::open(&overlay, &ctx.scene("picker.scn"), &appearance)?;
+    let mut stage = ctx.open_stage(&overlay, "picker.scn", &appearance)?;
     let scale = overlay.scale(layer);
     stage.fact("sw", size.0);
     stage.fact("sh", size.1);
@@ -1048,7 +1075,7 @@ fn run_select(
     );
     overlay.wait_configured(Duration::from_secs(5))?;
 
-    let mut stage = Stage::open(&overlay, &ctx.scene("select.scn"), &appearance)?;
+    let mut stage = ctx.open_stage(&overlay, "select.scn", &appearance)?;
     stage.fact(
         "mode",
         match mode {
@@ -1297,7 +1324,7 @@ fn run_access(ctx: &Ctx, q: &AccessQuestion) -> anyhow::Result<Option<access::Ou
         .size
         .context("the overlay was closed at once")?;
     let scale = overlay.scale(layer);
-    let mut stage = Stage::open(&overlay, &ctx.scene("access.scn"), &appearance)?;
+    let mut stage = ctx.open_stage(&overlay, "access.scn", &appearance)?;
     let mut dialog = access::Dialog::new(q.toggles.iter().map(|(_, _, on)| *on).collect());
     stage.fact("sw", size.0);
     stage.fact("sh", size.1);

@@ -68,6 +68,7 @@ victi-portal/
       access.rs     the Access dialog's logic
       loupe.rs      the loupe's magnified pixels
       theme.rs      victi.toml's appearance as the shell's theme facts
+      look.rs       the look's style on a copy of the dialogs' scenes
       thumbs.rs     live miniatures through the capture client
       overlay.rs    the dialogs' Wayland connection: layers, input, pictures
       scene.rs      ScenePicker: the dialogs as scaena scenes
@@ -141,6 +142,8 @@ The picker, the area and the loupe, and the Access dialog are scaena scenes embe
 `data/scenes/portal/{picker,select,access}.scn` import the shell's library (`../lib/tokens.scn`, `materials.scn`, `glass.scn`, `controls.scn`, and include `theme.scn`): the same tokens, glass (`PanelGlass`, `PopupGlass`), controls (`Plate`, `FocusRing`, `Button`, `Switch`) and theme facts as the bar and the launcher. They are installed next to the shell's scenes, `PREFIX/share/victi/scenes/portal/`, so that `../lib` is the shell's; in a checkout `data/scenes/lib` links to `../../../victi-shell/lib`. The portal looks for `portal/picker.scn` in `$VICTI_SCENES` (as the session launcher names the shell's scenes), `PREFIX/share/victi/scenes` next to the binary (`PREFIX/lib/victi-portal`), this checkout's `data/scenes` in a debug build only (`cargo run`, the tests), then `/usr/share/victi/scenes` (`scene::scene_dirs`). A release binary has no path of the build machine in it (packaging's `verify.sh` looks for such paths).
 
 The theme is `victi.toml`'s appearance, read at each dialog from the settings directory the Settings portal reads, and given to the scene as the facts the shell's supervisor sends (`picker/theme.rs`; a test checks the names against `lib/theme.scn`): dark, light, high contrast (opaque panels, full-strength text and rings), the accent, the font and its size, reduced motion. limen's own high-contrast mode reaches the scenes as `contrast.high`.
+
+The look (`[look] id` of the same `victi.toml`; victi-session's docs/looks.md) is worn as the shell's own dialogs wear it (`picker/look.rs`): at the first dialog after the look or its manifest changed, the dialogs' `portal/` and the `lib/` they import are copied into `$XDG_RUNTIME_DIR/victi-portal-look/` with the look's style written in (victi-config's `look::style::apply_to_tree`: its tokens, glass, colours and palette), and the dialogs load from the copy. A look never replaces a dialog. VictiDE's own look (no style), a look that cannot be found, a copy that cannot be made, or a restyled scene that does not start leave the dialog in its own style, said in the log. These are the portal's three dialogs; the file chooser is xdg-desktop-portal-gtk's (`data/victi-portals.conf`), a GTK dialog no look restyles.
 
 ### The picker
 

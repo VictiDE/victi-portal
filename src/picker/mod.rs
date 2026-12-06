@@ -14,6 +14,7 @@
 //! magnified pixels).
 
 pub mod access;
+pub mod look;
 pub mod loupe;
 pub mod select;
 pub mod sources;
