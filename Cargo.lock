@@ -1511,7 +1511,7 @@ dependencies = [
 
 [[package]]
 name = "limen-protocols"
-version = "0.3.0-dev"
+version = "0.3.0-rc.1"
 dependencies = [
  "bitflags",
  "wayland-backend",
@@ -2426,7 +2426,7 @@ dependencies = [
 
 [[package]]
 name = "scaena"
-version = "0.3.0-dev"
+version = "0.3.0-rc.1"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -2453,6 +2453,7 @@ dependencies = [
  "resvg",
  "serde_json",
  "smithay-client-toolkit",
+ "swash",
  "sys-locale",
  "typed-arena",
  "wayland-client",
@@ -3168,7 +3169,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "victi-config"
-version = "0.3.0-dev"
+version = "0.3.0-rc.1"
 dependencies = [
  "notify",
  "serde",
@@ -3178,7 +3179,7 @@ dependencies = [
 
 [[package]]
 name = "victi-portal"
-version = "0.3.0-dev"
+version = "0.3.0-rc.1"
 dependencies = [
  "anyhow",
  "async-io",
