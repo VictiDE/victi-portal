@@ -179,7 +179,7 @@ No dialog opens while the session is locked: limen would not show it (only lock 
 
 ## Consent
 
-Nothing of the screen leaves the portal unless the user agreed in a dialog VictiDE shows. The security review of 2026-11-29 found that the portal at `main` shared the first output, answered interactive screenshots and colours without asking, and answered any caller; this section is what holds now, and `tests/consent.rs` and `tests/frontend_rules.rs` check it.
+Nothing of the screen leaves the portal unless the user agreed in a dialog VictiDE shows. A security review found that the portal at `main` shared the first output, answered interactive screenshots and colours without asking, and answered any caller; this section is what holds now, and `tests/consent.rs` and `tests/frontend_rules.rs` check it.
 
 ### What the frontend does, and what the backend must
 
