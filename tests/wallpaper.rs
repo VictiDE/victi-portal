@@ -21,6 +21,8 @@
 //! `VICTI_SCAENA_BIN`).
 
 mod common;
+#[path = "skip/mod.rs"]
+mod skip;
 
 use std::{
     collections::HashMap,
@@ -108,16 +110,18 @@ fn set_wallpaper_on(
 #[test]
 fn setting_the_wallpaper_through_the_frontend() {
     let Some(bin) = std::env::var_os("LIMEN_BIN").map(PathBuf::from) else {
-        eprintln!("skipping: set LIMEN_BIN to a limen binary");
+        crate::skip::skipped(format_args!("skipping: set LIMEN_BIN to a limen binary"));
         return;
     };
     if !frontend::available() {
-        eprintln!("skipping: no {}", frontend::FRONTEND);
+        crate::skip::skipped(format_args!("skipping: no {}", frontend::FRONTEND));
         return;
     }
     let scenes = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/scenes");
     if !scenes.join("lib/tokens.scn").exists() {
-        eprintln!("skipping: no victi-shell/lib next to this checkout");
+        crate::skip::skipped(format_args!(
+            "skipping: no victi-shell/lib next to this checkout"
+        ));
         return;
     }
     let dir = TestDir::new("wallpaper");
@@ -386,31 +390,33 @@ const YELLOW: [u8; 3] = [230, 200, 40];
 #[test]
 fn the_shell_shows_the_wallpaper_the_portal_sets() {
     let Some(bin) = std::env::var_os("LIMEN_BIN").map(PathBuf::from) else {
-        eprintln!("skipping: set LIMEN_BIN to a limen binary");
+        crate::skip::skipped(format_args!("skipping: set LIMEN_BIN to a limen binary"));
         return;
     };
     if !frontend::available() {
-        eprintln!("skipping: no {}", frontend::FRONTEND);
+        crate::skip::skipped(format_args!("skipping: no {}", frontend::FRONTEND));
         return;
     }
     let scenes = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/scenes");
     if !scenes.join("lib/tokens.scn").exists() {
-        eprintln!("skipping: no victi-shell/lib next to this checkout");
+        crate::skip::skipped(format_args!(
+            "skipping: no victi-shell/lib next to this checkout"
+        ));
         return;
     }
     let Some(shell_bin) = built(
         "VICTI_SHELL_BIN",
         "../victi-shell/supervisor/target/release/victi-shell",
     ) else {
-        eprintln!(
+        crate::skip::skipped(format_args!(
             "skipping: victi-shell is not built (cargo build --release in ../victi-shell/supervisor, or set VICTI_SHELL_BIN)"
-        );
+        ));
         return;
     };
     let Some(scaena) = built("VICTI_SCAENA_BIN", "../scaena/target/release/scaena") else {
-        eprintln!(
+        crate::skip::skipped(format_args!(
             "skipping: scaena is not built (cargo build --release in ../scaena, or set VICTI_SCAENA_BIN)"
-        );
+        ));
         return;
     };
     let dir = TestDir::new("wallpaper-shell");

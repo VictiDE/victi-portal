@@ -7,6 +7,8 @@
 //! The second test needs `LIMEN_BIN` (skipped with a message without it).
 
 mod common;
+#[path = "skip/mod.rs"]
+mod skip;
 
 use std::{
     collections::HashMap,
@@ -115,7 +117,9 @@ fn one_frame(node: u32) {
 #[test]
 fn pipewire_comes_and_goes() {
     let Some(bin) = std::env::var_os("LIMEN_BIN").map(PathBuf::from) else {
-        eprintln!("skipping: set LIMEN_BIN to a limen binary with ext-image-copy-capture");
+        crate::skip::skipped(format_args!(
+            "skipping: set LIMEN_BIN to a limen binary with ext-image-copy-capture"
+        ));
         return;
     };
     let dir = TestDir::new("lazy-pipewire");

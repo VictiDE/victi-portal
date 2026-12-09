@@ -17,6 +17,8 @@
 //! `lib/` next to this checkout.
 
 mod common;
+#[path = "skip/mod.rs"]
+mod skip;
 
 use std::{
     collections::HashMap,
@@ -145,11 +147,13 @@ fn uri_image(results: &Results) -> RgbaImage {
 #[test]
 fn the_dialogs_on_limen() {
     let Some(bin) = std::env::var_os("LIMEN_BIN").map(PathBuf::from) else {
-        eprintln!("skipping: set LIMEN_BIN to a limen binary");
+        crate::skip::skipped(format_args!("skipping: set LIMEN_BIN to a limen binary"));
         return;
     };
     let Some(scenes) = scenes() else {
-        eprintln!("skipping: no victi-shell/lib next to this checkout");
+        crate::skip::skipped(format_args!(
+            "skipping: no victi-shell/lib next to this checkout"
+        ));
         return;
     };
     let dir = TestDir::new("picker");

@@ -16,6 +16,8 @@
 //! Skipped (with a message) without `LIMEN_BIN`.
 
 mod common;
+#[path = "skip/mod.rs"]
+mod skip;
 
 use std::{
     collections::HashMap,
@@ -127,7 +129,7 @@ fn brightest(image: &victi_portal::image::RgbaImage) -> u8 {
 #[test]
 fn casts_survive_what_happens_around_them() {
     let Some(bin) = std::env::var_os("LIMEN_BIN").map(PathBuf::from) else {
-        eprintln!("skipping: set LIMEN_BIN to a limen binary");
+        crate::skip::skipped(format_args!("skipping: set LIMEN_BIN to a limen binary"));
         return;
     };
     let dir = TestDir::new("robust");

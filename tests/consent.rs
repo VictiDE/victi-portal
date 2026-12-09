@@ -20,6 +20,8 @@
 //! shell's `lib/` next to this checkout.
 
 mod common;
+#[path = "skip/mod.rs"]
+mod skip;
 
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 
@@ -158,16 +160,18 @@ fn wait_gone(limen: &Limen) {
 #[test]
 fn nothing_is_captured_without_consent() {
     let Some(bin) = std::env::var_os("LIMEN_BIN").map(PathBuf::from) else {
-        eprintln!("skipping: set LIMEN_BIN to a limen binary");
+        crate::skip::skipped(format_args!("skipping: set LIMEN_BIN to a limen binary"));
         return;
     };
     if !frontend::available() {
-        eprintln!("skipping: no {}", frontend::FRONTEND);
+        crate::skip::skipped(format_args!("skipping: no {}", frontend::FRONTEND));
         return;
     }
     let scenes = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/scenes");
     if !scenes.join("lib/tokens.scn").exists() {
-        eprintln!("skipping: no victi-shell/lib next to this checkout");
+        crate::skip::skipped(format_args!(
+            "skipping: no victi-shell/lib next to this checkout"
+        ));
         return;
     }
     std::fs::create_dir_all(artifacts()).unwrap();

@@ -9,6 +9,8 @@
 //! Skipped (with a message) without xdg-desktop-portal.
 
 mod common;
+#[path = "skip/mod.rs"]
+mod skip;
 
 use std::{
     collections::HashMap,
@@ -118,7 +120,7 @@ fn methods(calls: &Shared) -> Vec<String> {
 #[test]
 fn what_the_frontend_asks_before_the_backend() {
     if !frontend::available() {
-        eprintln!("skipping: no {}", frontend::FRONTEND);
+        crate::skip::skipped(format_args!("skipping: no {}", frontend::FRONTEND));
         return;
     }
     let dir = TestDir::new("frontend-rules");

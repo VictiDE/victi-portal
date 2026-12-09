@@ -10,6 +10,8 @@
 //! Skipped (with a message) without `LIMEN_BIN`, xdg-desktop-portal or zenity.
 
 mod common;
+#[path = "skip/mod.rs"]
+mod skip;
 
 use std::{
     path::{Path, PathBuf},
@@ -133,11 +135,11 @@ fn zenity(dir: &Path, bus: &str, limen: &Limen, log: &str) -> Process {
 #[test]
 fn zenity_comes_up_dark_with_the_portal_and_follows_the_file() {
     let Some(bin) = std::env::var_os("LIMEN_BIN").map(PathBuf::from) else {
-        eprintln!("skipping: set LIMEN_BIN to a limen binary");
+        crate::skip::skipped(format_args!("skipping: set LIMEN_BIN to a limen binary"));
         return;
     };
     if !Path::new(FRONTEND).exists() || Command::new("zenity").arg("--version").output().is_err() {
-        eprintln!("skipping: needs {FRONTEND} and zenity");
+        crate::skip::skipped(format_args!("skipping: needs {FRONTEND} and zenity"));
         return;
     }
     let dir = TestDir::new("toolkit");

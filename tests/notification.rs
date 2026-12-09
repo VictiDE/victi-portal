@@ -9,6 +9,8 @@
 //! xdg-desktop-portal-gtk.
 
 mod common;
+#[path = "skip/mod.rs"]
+mod skip;
 
 use std::{
     collections::HashMap,
@@ -61,11 +63,13 @@ impl Server {
 #[test]
 fn notifications_go_to_the_shell_through_the_gtk_portal() {
     let Some(bin) = std::env::var_os("LIMEN_BIN").map(PathBuf::from) else {
-        eprintln!("skipping: set LIMEN_BIN to a limen binary");
+        crate::skip::skipped(format_args!("skipping: set LIMEN_BIN to a limen binary"));
         return;
     };
     if !frontend::available() || !Path::new(GTK).exists() {
-        eprintln!("skipping: no xdg-desktop-portal or xdg-desktop-portal-gtk");
+        crate::skip::skipped(format_args!(
+            "skipping: no xdg-desktop-portal or xdg-desktop-portal-gtk"
+        ));
         return;
     }
     let dir = TestDir::new("notification");

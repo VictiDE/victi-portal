@@ -13,6 +13,8 @@
 //! test, xdg-desktop-portal).
 
 mod common;
+#[path = "skip/mod.rs"]
+mod skip;
 
 use std::{
     collections::HashMap,
@@ -156,11 +158,11 @@ impl Drop for IdleWatch {
 #[test]
 fn inhibiting_suspend_and_idle_through_the_frontend() {
     let Some(bin) = std::env::var_os("LIMEN_BIN").map(PathBuf::from) else {
-        eprintln!("skipping: set LIMEN_BIN to a limen binary");
+        crate::skip::skipped(format_args!("skipping: set LIMEN_BIN to a limen binary"));
         return;
     };
     if !frontend::available() {
-        eprintln!("skipping: no {}", frontend::FRONTEND);
+        crate::skip::skipped(format_args!("skipping: no {}", frontend::FRONTEND));
         return;
     }
     let dir = TestDir::new("inhibit");
@@ -316,7 +318,7 @@ fn inhibiting_suspend_and_idle_through_the_frontend() {
 #[test]
 fn the_screensaver_api_holds_idleness_until_its_caller_leaves() {
     let Some(bin) = std::env::var_os("LIMEN_BIN").map(PathBuf::from) else {
-        eprintln!("skipping: set LIMEN_BIN to a limen binary");
+        crate::skip::skipped(format_args!("skipping: set LIMEN_BIN to a limen binary"));
         return;
     };
     let dir = TestDir::new("screensaver-idle");

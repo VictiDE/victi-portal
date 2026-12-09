@@ -11,6 +11,8 @@
 //! Skipped (with a message) without `LIMEN_BIN` or xdg-desktop-portal.
 
 mod common;
+#[path = "skip/mod.rs"]
+mod skip;
 
 use std::{
     collections::HashMap,
@@ -154,11 +156,13 @@ fn gstreamer_frame(
 #[test]
 fn applications_cast_through_xdg_desktop_portal() {
     let Some(bin) = std::env::var_os("LIMEN_BIN").map(PathBuf::from) else {
-        eprintln!("skipping: set LIMEN_BIN to a limen binary with ext-image-copy-capture");
+        crate::skip::skipped(format_args!(
+            "skipping: set LIMEN_BIN to a limen binary with ext-image-copy-capture"
+        ));
         return;
     };
     if !Path::new(FRONTEND).exists() {
-        eprintln!("skipping: no {FRONTEND}");
+        crate::skip::skipped(format_args!("skipping: no {FRONTEND}"));
         return;
     }
     let dir = TestDir::new("frontend");

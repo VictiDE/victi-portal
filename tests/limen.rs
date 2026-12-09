@@ -13,6 +13,8 @@
 //! One test function: it sets this process's PipeWire environment.
 
 mod common;
+#[path = "skip/mod.rs"]
+mod skip;
 
 use std::{
     collections::HashMap,
@@ -126,7 +128,9 @@ fn screen_cast_through_pipewire_matches_limens_screenshot() {
         .with_test_writer()
         .try_init();
     let Some(bin) = std::env::var_os("LIMEN_BIN").map(PathBuf::from) else {
-        eprintln!("skipping: set LIMEN_BIN to a limen binary with ext-image-copy-capture");
+        crate::skip::skipped(format_args!(
+            "skipping: set LIMEN_BIN to a limen binary with ext-image-copy-capture"
+        ));
         return;
     };
     let dir = TestDir::new("limen");

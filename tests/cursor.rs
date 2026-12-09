@@ -8,6 +8,8 @@
 //! Skipped (with a message) without `LIMEN_BIN`.
 
 mod common;
+#[path = "skip/mod.rs"]
+mod skip;
 
 use std::{
     collections::HashMap,
@@ -30,7 +32,7 @@ use zbus::zvariant::Value;
 #[test]
 fn the_pointer_as_stream_metadata() {
     let Some(bin) = std::env::var_os("LIMEN_BIN").map(PathBuf::from) else {
-        eprintln!("skipping: set LIMEN_BIN to a limen binary");
+        crate::skip::skipped(format_args!("skipping: set LIMEN_BIN to a limen binary"));
         return;
     };
     let dir = TestDir::new("cursor");

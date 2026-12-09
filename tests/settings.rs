@@ -8,6 +8,8 @@
 //! Skipped (with a message) without xdg-desktop-portal.
 
 mod common;
+#[path = "skip/mod.rs"]
+mod skip;
 
 use std::{
     collections::HashMap,
@@ -98,7 +100,7 @@ async fn read_one(proxy: &zbus::Proxy<'_>, namespace: &str, key: &str) -> OwnedV
 #[test]
 fn applications_read_the_colour_scheme_through_xdg_desktop_portal() {
     if !Path::new(FRONTEND).exists() {
-        eprintln!("skipping: no {FRONTEND}");
+        crate::skip::skipped(format_args!("skipping: no {FRONTEND}"));
         return;
     }
     let dir = TestDir::new("settings-frontend");

@@ -14,6 +14,8 @@
 //! (skipped with a message where it is not installed).
 
 mod common;
+#[path = "skip/mod.rs"]
+mod skip;
 
 use std::{collections::HashMap, os::unix::fs::PermissionsExt, path::Path, time::Duration};
 
@@ -292,7 +294,7 @@ fn whoever_owns_the_name_is_the_frontend() {
 #[test]
 fn the_real_frontend_across_restarts() {
     if !frontend::available() {
-        eprintln!("skipping: no {}", frontend::FRONTEND);
+        crate::skip::skipped(format_args!("skipping: no {}", frontend::FRONTEND));
         return;
     }
     let dir = TestDir::new("restart-real");

@@ -12,6 +12,8 @@
 //! this checkout, or dbus-daemon, at-spi-bus-launcher and python3 with Atspi.
 
 mod common;
+#[path = "skip/mod.rs"]
+mod skip;
 
 use std::{
     collections::HashMap,
@@ -181,18 +183,22 @@ impl Drop for Atspi {
 #[test]
 fn the_consent_dialog_is_read_over_at_spi() {
     let Some(bin) = std::env::var_os("LIMEN_BIN").map(PathBuf::from) else {
-        eprintln!("skipping: set LIMEN_BIN to a limen binary");
+        crate::skip::skipped(format_args!("skipping: set LIMEN_BIN to a limen binary"));
         return;
     };
     let Some(scenes) = scenes() else {
-        eprintln!("skipping: no victi-shell/lib next to this checkout");
+        crate::skip::skipped(format_args!(
+            "skipping: no victi-shell/lib next to this checkout"
+        ));
         return;
     };
     let dir = TestDir::new("atspi");
     let bus = Bus::start(dir.path());
     let run = dir.run();
     let Some(atspi) = Atspi::start(&bus.address, &run) else {
-        println!("skipped: no dbus-daemon, at-spi-bus-launcher or python3 with Atspi here");
+        crate::skip::skipped(format_args!(
+            "skipped: no dbus-daemon, at-spi-bus-launcher or python3 with Atspi here"
+        ));
         return;
     };
     let _daemons = PipeWireDaemons::start(dir.path(), &bus.address);
