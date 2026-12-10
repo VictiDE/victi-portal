@@ -77,13 +77,20 @@ pub fn skipped(why: fmt::Arguments<'_>) {
         .trim_start_matches(':')
         .trim()
         .to_string();
-    let test = std::thread::current().name().unwrap_or("a test").to_string();
+    let test = std::thread::current()
+        .name()
+        .unwrap_or("a test")
+        .to_string();
     if unset(&why) && std::env::var("VICTI_TEST_STRICT").is_ok_and(|v| v == "1") {
         panic!("{test} would be skipped, which VICTI_TEST_STRICT=1 forbids: {why}");
     }
     // Not `eprintln!`: the harness captures that for a passing test.
     let _ = writeln!(std::io::stderr(), "SKIPPED {test}: {why}");
-    *SKIPS.lock().unwrap_or_else(|e| e.into_inner()).entry(why).or_default() += 1;
+    *SKIPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(why)
+        .or_default() += 1;
     SUMMARY.call_once(|| {
         // SAFETY: registers a plain function that only writes to stderr.
         unsafe { atexit(summary) };
