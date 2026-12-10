@@ -797,25 +797,27 @@ fn show_sources(stage: &mut Stage, dialog: &Dialog, pictures: &mut Pictures, sca
 }
 
 /// The picker's zone (`picker.scn`) that has the focus: the shown tab,
-/// a card, a switch (`portal/focusable.scn`'s `pswitch.N`, which the
-/// library's name prefixes) or a button (`Focusable.pbutton.N`).
+/// a card, a switch (`portal/focusable.scn`'s `pswitch.N`) or a button
+/// (`pbutton.N`). A zone of a component's copy is told by its own name and
+/// the copy's (`pbutton.0#NamedButton383`), without the library's: scaena
+/// finds it by the part before `#`.
 fn sources_zone(focus: sources::Focus, tab: usize) -> String {
     match focus {
         sources::Focus::Tabs => format!("tabhit.{tab}"),
         sources::Focus::Item(i) => format!("card.{i}"),
-        sources::Focus::Pointer => "Focusable.pswitch.0".into(),
-        sources::Focus::Remember => "Focusable.pswitch.1".into(),
-        sources::Focus::Cancel => "Focusable.pbutton.0".into(),
-        sources::Focus::Confirm => "Focusable.pbutton.1".into(),
+        sources::Focus::Pointer => "pswitch.0".into(),
+        sources::Focus::Remember => "pswitch.1".into(),
+        sources::Focus::Cancel => "pbutton.0".into(),
+        sources::Focus::Confirm => "pbutton.1".into(),
     }
 }
 
 /// The Access dialog's zone (`access.scn`) that has the focus.
 fn access_zone(focus: access::Focus) -> String {
     match focus {
-        access::Focus::Toggle(j) => format!("Focusable.pswitch.{j}"),
-        access::Focus::Deny => "Focusable.pbutton.0".into(),
-        access::Focus::Grant => "Focusable.pbutton.1".into(),
+        access::Focus::Toggle(j) => format!("pswitch.{j}"),
+        access::Focus::Deny => "pbutton.0".into(),
+        access::Focus::Grant => "pbutton.1".into(),
     }
 }
 
@@ -1818,22 +1820,22 @@ mod tests {
             (sources::Focus::Item(4), "card.4", None),
             (
                 sources::Focus::Pointer,
-                "Focusable.pswitch.0",
+                "pswitch.0",
                 Some("NamedSwitch(0, pointer_on"),
             ),
             (
                 sources::Focus::Remember,
-                "Focusable.pswitch.1",
+                "pswitch.1",
                 Some("NamedSwitch(1, remember_on"),
             ),
             (
                 sources::Focus::Cancel,
-                "Focusable.pbutton.0",
+                "pbutton.0",
                 Some("NamedButton(0, \"Cancel\""),
             ),
             (
                 sources::Focus::Confirm,
-                "Focusable.pbutton.1",
+                "pbutton.1",
                 Some("NamedButton(1, confirm_label"),
             ),
         ] {
@@ -1845,17 +1847,17 @@ mod tests {
         for (focus, zone, call) in [
             (
                 access::Focus::Toggle(2),
-                "Focusable.pswitch.2",
+                "pswitch.2",
                 "NamedSwitch(j, tg[j].on",
             ),
             (
                 access::Focus::Deny,
-                "Focusable.pbutton.0",
+                "pbutton.0",
                 "NamedButton(0, deny_label",
             ),
             (
                 access::Focus::Grant,
-                "Focusable.pbutton.1",
+                "pbutton.1",
                 "NamedButton(1, grant_label",
             ),
         ] {

@@ -1,6 +1,6 @@
 // focusable: the shell's Button and Switch (lib/controls.scn), drawn the
-// same, with a zone of a name of their own: `pbutton.ID` and `pswitch.ID`,
-// `Focusable.pbutton.ID` and `Focusable.pswitch.ID` from outside.
+// same, with a zone of a name of their own: `pbutton.ID` and `pswitch.ID`
+// (told as `pbutton.ID#NamedButton57`: the copy's number after it).
 //
 // victi-portal keeps the dialogs' keyboard focus itself and tells assistive
 // technologies where it is by the zone's name (scaena's
