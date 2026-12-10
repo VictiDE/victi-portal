@@ -239,14 +239,15 @@ fn the_consent_dialog_is_read_over_at_spi() {
     limen.wait_layers("victi-portal", 1);
 
     // Share's group is as large as its row is measured, which a first
-    // layout may not know yet: until then Share's words are told as a
-    // label, not a button (once in 6 runs).
+    // layout may not know yet: until then Share's words are also told as a
+    // label outside its button (twice in 7 runs).
     let ready = |n: &[serde_json::Value]| {
         n.iter().any(|n| n["name"] == "Cancel")
             && n.iter().any(|n| n["name"] == "Windows")
-            && n.iter().any(|n| {
-                n["name"] == "Share" && (n["role"] == "push button" || n["role"] == "button")
-            })
+            && n.iter().any(|n| n["name"] == "Share")
+            && !n
+                .iter()
+                .any(|n| n["name"] == "Share" && n["role"] == "label")
     };
     // (A press over AT-SPI acts on the node itself, since scaena 6d93896:
     // no need to wait for the dialog's layout to settle first.)
