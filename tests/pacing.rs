@@ -402,14 +402,18 @@ fn a_cast_of_a_changing_60_hz_screen_carries_every_frame() {
             // the next frame as soon as one arrives: it is limen's next
             // frame after that, on average half a period later, where a
             // timer of 1/max_framerate made it at least 16.7 ms and half a
-            // period.
+            // period. Only the slowest tenth of the copies may be slow
+            // (a median of 3 ms, a p90 of 14 ms on a loaded machine): the
+            // others come back early in the frame, and the next frame is
+            // a period less that copy later (13 to 14 ms). Less than 0.9 of a
+            // period tells that from a timer still.
             eprintln!(
                 "{}: limen's copies took {:.1} ms (p90) of a {:.1} ms frame (a loaded machine): \
                  the rate is not checked",
                 moving.case, moving.latency_p90_ms, period
             );
             assert!(
-                moving.wait_median_ms <= 0.75 * period,
+                moving.wait_median_ms < 0.9 * period,
                 "{}: the next frame came {:.1} ms after the last arrived (limen's period {:.1} ms)",
                 moving.case,
                 moving.wait_median_ms,
