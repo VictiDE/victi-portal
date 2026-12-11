@@ -297,9 +297,13 @@ fn the_consent_dialog_is_read_over_at_spi() {
 
     // The dialog's own focus, told as the focused node: first the screen's
     // card (the first entry of the first tab), then where Tab takes it.
+    // (A walk of the tree is no snapshot: read while the focus moves, it
+    // can find the node that had it still focused beside the one that has
+    // it now; read again until one is.)
     let focused_after = |what: &str, want: &dyn Fn(&serde_json::Value) -> bool| {
         let nodes = atspi.tree_until("Share your screen", |n| {
-            n.iter().any(|n| focused(n) && want(n))
+            let f: Vec<_> = n.iter().filter(|n| focused(n)).collect();
+            f.len() == 1 && want(f[0])
         });
         let f: Vec<_> = nodes.iter().filter(|n| focused(n)).collect();
         assert!(
